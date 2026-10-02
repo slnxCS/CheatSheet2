@@ -40,6 +40,7 @@ const char* lang_str_ai_take_photo();
 const char* lang_str_ai_send();
 const char* lang_str_ai_no_photo();
 const char* lang_str_ai_waiting();
+const char* lang_str_ai_vf_hint();
 const char* lang_str_app_explorer();
 const char* lang_str_explorer_title();
 const char* lang_str_explorer_flash();

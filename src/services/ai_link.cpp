@@ -6,6 +6,7 @@
 #include "ui/app_host.h"
 #include <Arduino.h>
 #include <WebServer.h>
+#include <lvgl.h>
 #include <FS.h>
 #include <LittleFS.h>
 #include <SD_MMC.h>
@@ -50,6 +51,8 @@ static char        pers_line[AI_HIST_Q + AI_HIST_A + 64];
 
 static volatile bool ai_ready = false;
 static volatile bool server_started = false;
+
+static size_t sanitize_utf8(char* s, size_t max);   // см. «Разбор», ниже
 
 // ---------- Геттеры ----------
 
@@ -298,6 +301,9 @@ static void hist_load() {
                 strncpy(e.time, line + 2, sizeof(e.time) - 1);
                 esc_read(f1 + 1, e.q, AI_HIST_Q);
                 esc_read(f2 + 1, e.a, AI_HIST_A);
+                // Старые записи могли прийти до санитайза — почистить
+                sanitize_utf8(e.q, AI_HIST_Q);
+                sanitize_utf8(e.a, AI_HIST_A);
                 hist_head = (hist_head + 1) % AI_HIST_MAX;
                 if (hist_cnt < AI_HIST_MAX) hist_cnt++;
             }
@@ -370,6 +376,74 @@ static void json_escape_write(String& out, const char* s) {
         else if ((unsigned char)c < 0x20) { /* пропускаем управляющие */ }
         else out += c;
     }
+}
+
+// ---------- Санитайз текста от ИИ/телефона ----------
+// Шрифт lv_font_cyr_14 покрывает не всё (см. scripts/gen_fonts.sh): эмодзи,
+// китайский, маталнум-символы в нём отсутствуют — LVGL рисует их пустым
+// квадратом. Порядок обработки кодпоинта:
+//   1) есть глиф в шрифте — оставляем как есть;
+//   2) fullwidth ASCII (U+FF01..FF5E) — сводим к обычному ASCII;
+//   3) известные символы — заменяем ASCII-текстом;
+//   4) остальное — молча убираем (эмодзи, ZWJ-последовательности и т.п.).
+// Таблица замен обязана быть не длиннее исходной UTF-8-последовательности —
+// санитайз работает на месте.
+static const char* sanitize_repl(uint32_t cp) {
+    switch (cp) {
+        case 0x2194: return "<->";      // ↔
+        case 0x21D0: return "<=";       // ⇐
+        case 0x21D2: return "=>";       // ⇒
+        case 0x21D4: return "<=>";      // ⇔
+        case 0x2103: return "\xC2\xB0" "C";   // °C
+        case 0x2109: return "\xC2\xB0" "F";   // °F
+        case 0x2122: return "TM";       // ™
+        case 0x2215: return "/";        // ∕
+        case 0x2044: return "/";        // ⁄
+        case 0x25A0: return "#";        // ■
+        case 0xFFFD: return "?";        // �
+        default: return nullptr;
+    }
+}
+
+static size_t sanitize_utf8(char* s, size_t max) {
+    size_t i = 0, o = 0, removed = 0;
+    while (s[i] && o < max - 1) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp;
+        int n;
+        if (c < 0x80)               { cp = c;                n = 1; }
+        else if ((c & 0xE0) == 0xC0){ cp = c & 0x1F;         n = 2; }
+        else if ((c & 0xF0) == 0xE0){ cp = c & 0x0F;         n = 3; }
+        else if ((c & 0xF8) == 0xF0){ cp = c & 0x07;         n = 4; }
+        else { i++; removed++; continue; }            // битый байт
+        for (int k = 1; k < n; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) { n = 0; break; }
+            cp = (cp << 6) | ((uint8_t)s[i + k] & 0x3F);
+        }
+        if (!n) { i++; removed++; continue; }         // битая последовательность
+        i += n;
+
+        if (cp == '\n' || cp == '\r' || cp == '\t') { s[o++] = (char)cp; continue; }
+        if (cp < 0x20 || cp == 0x7F) { removed++; continue; }
+
+        lv_font_glyph_dsc_t d;
+        if (lv_font_get_glyph_dsc(&lv_font_cyr_14, &d, cp, 0)) {
+            for (int k = 0; k < n; k++) s[o++] = s[i - n + k];
+            continue;
+        }
+        if (cp >= 0xFF01 && cp <= 0xFF5E) {           // fullwidth → ASCII
+            s[o++] = (char)(cp - 0xFEE0);
+            continue;
+        }
+        const char* r = sanitize_repl(cp);
+        if (r) {
+            while (*r && o < max - 1) s[o++] = *r++;
+        } else {
+            removed++;                                // убрали (эмодзи и пр.)
+        }
+    }
+    s[o] = '\0';
+    return removed;
 }
 
 // ---------- HTTP-обработчики (HTTP-задача) ----------
@@ -447,19 +521,32 @@ static void handle_chat_reply() {
 
     char qdec[AI_HIST_Q];
     url_decode(q_h.c_str(), qdec, sizeof(qdec));
+    size_t q_rm = sanitize_utf8(qdec, sizeof(qdec));
+
+    // Ответ тоже чистим: квадраты в шрифте вместо чужих символов
+    static char txt[ANSWER_MAX];   // HTTP-задача однопоточная — буфер общий
+    size_t blen = body.length();
+    if (blen >= ANSWER_MAX) blen = ANSWER_MAX - 1;
+    memcpy(txt, body.c_str(), blen);
+    txt[blen] = '\0';
+    size_t a_rm = sanitize_utf8(txt, sizeof(txt));
+    size_t tlen = strlen(txt);
 
     portENTER_CRITICAL(&lk_mux);
-    memcpy(answer_buf, body.c_str(), body.length());
-    answer_len = body.length();
+    memcpy(answer_buf, txt, tlen);
+    answer_len = tlen;
     portEXIT_CRITICAL(&lk_mux);
 
     // Сначала — дозапись в последний «висящий» вопрос, иначе новый обмен
-    if (!hist_fill_last_answer(body.c_str()))
-        hist_add(1, qdec, body.c_str());
+    if (!hist_fill_last_answer(txt))
+        hist_add(1, qdec, txt);
 
     Serial.printf("ai_link: chat reply #%u (X-Id=%s, q=%u chars, a=%u chars)\n",
                   (unsigned)answer_seq, id_h.c_str(),
-                  (unsigned)strlen(qdec), (unsigned)body.length());
+                  (unsigned)strlen(qdec), (unsigned)tlen);
+    if (q_rm + a_rm)
+        Serial.printf("ai_link: sanitize: removed %u unsupported chars\n",
+                      (unsigned)(q_rm + a_rm));
     server.send(200, "text/plain", "ok");
 }
 
@@ -476,13 +563,15 @@ static void h_question() {
     String q_h = server.header("X-Question");
     char qdec[AI_HIST_Q];
     url_decode(q_h.c_str(), qdec, sizeof(qdec));
+    size_t q_rm = sanitize_utf8(qdec, sizeof(qdec));
     if (!qdec[0]) {
         server.send(400, "text/plain", "no question");
         return;
     }
     hist_add(2, qdec, "");
-    Serial.printf("ai_link: question from phone (%u chars)\n",
-                  (unsigned)strlen(qdec));
+    Serial.printf("ai_link: question from phone (%u chars%s%u)\n",
+                  (unsigned)strlen(qdec),
+                  q_rm ? ", cleaned=" : "", (unsigned)q_rm);
     server.send(200, "text/plain", "ok");
 }
 

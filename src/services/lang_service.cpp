@@ -43,6 +43,7 @@ struct LangStrings {
     const char* ai_send;
     const char* ai_no_photo;
     const char* ai_waiting;
+    const char* ai_vf_hint;      // подсказка в видоискателе чата «ИИ»
 };
 
 static const LangStrings lang_en = {
@@ -84,6 +85,7 @@ static const LangStrings lang_en = {
     .ai_send       = "Send",
     .ai_no_photo   = "No photo - take one first",
     .ai_waiting    = "Waiting for the phone...",
+    .ai_vf_hint    = "OK — shoot · ← — back",
 };
 
 static const LangStrings lang_ru = {
@@ -125,6 +127,7 @@ static const LangStrings lang_ru = {
     .ai_send       = "Отправить",
     .ai_no_photo   = "Нет фото - сначала сфоткать",
     .ai_waiting    = "Ждём телефон...",
+    .ai_vf_hint    = "OK — снять · ← — назад",
 };
 
 static const LangStrings* langs[LANG_COUNT] = {
@@ -187,6 +190,7 @@ const char* lang_str_ai_nothing()     { return langs[current_lang]->ai_nothing; 
 const char* lang_str_ai_pending()     { return langs[current_lang]->ai_pending; }
 const char* lang_str_ai_taken()       { return langs[current_lang]->ai_taken; }
 const char* lang_str_ai_answered()    { return langs[current_lang]->ai_answered; }
+const char* lang_str_ai_vf_hint()     { return langs[current_lang]->ai_vf_hint; }
 
 const char* lang_str_settings_wifi_name(bool on) {
     return on ? langs[current_lang]->wifi_on : langs[current_lang]->wifi_off;

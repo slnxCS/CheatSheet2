@@ -193,6 +193,8 @@ class BridgeService : Service() {
     private var retriedSilent = false     // уже дали шанс тихому автовосстановлению
     private var bindFails = 0             // окно счётчика EPERM (шторм = ребуты ESP)
     private var bindFailsWin = 0L
+    private var pollTicks = 0             // тиков опроса — для пульса в логе
+    private var lastPollErrAt = 0L         // последняя ошибка опроса (троттлинг)
     @Volatile private var lastAvailableAt = 0L       // время onAvailable, мс
     @Volatile private var lostSeenSinceAvail = false // был ли onLost после него
     @Volatile private var connectFailed = false      // запрос не дал сети (диалог не подтверждён)
@@ -206,6 +208,19 @@ class BridgeService : Service() {
         override fun run() {
             if (espNetwork != null) {
                 exec.execute { pollSend() }
+            }
+            pollTicks++
+            // Пульс каждые ~2.5 мин — ключ к диагностике фона: во время
+            // теста с выключенным экраном смотрим, есть ли эти строки.
+            // НЕТ строк => процесс «спит»/убит (Doze/оптимизация батареи),
+            // ЕСТЬ строки => жив, и проблема в сети к устройству.
+            if (pollTicks % 75 == 0) {
+                BridgeBus.log(
+                    if (espNetwork != null)
+                        "фон: мост жив, опрос идёт (${pollTicks * 2 / 60} мин)"
+                    else
+                        "фон: мост жив, но сети к устройству нет (${pollTicks * 2 / 60} мин)"
+                )
             }
             mainHandler.postDelayed(this, 2000)
         }
@@ -521,8 +536,14 @@ class BridgeService : Service() {
                 BridgeBus.log("Устройство просит отправить фото (#$send)")
                 doPhotoAsk()
             }
-        } catch (_: Exception) {
-            // связи нет — просто ждём следующего опроса
+        } catch (e: Exception) {
+            // связи нет — ждём следующего опроса; в фоне это единственная
+            // улика, поэтому лог раз в 30 с (троттлинг, чтобы не спамить)
+            val now = System.currentTimeMillis()
+            if (now - lastPollErrAt > 30_000) {
+                lastPollErrAt = now
+                BridgeBus.log("! фон-опрос /api/state не проходит: ${e.message?.take(80)}")
+            }
         }
     }
 

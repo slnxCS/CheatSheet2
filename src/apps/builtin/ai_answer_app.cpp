@@ -22,6 +22,8 @@ static int focus_idx = 0;           // 0 = Сфоткать, 1 = Отправи�
 static int ui_cap_stage = -1;       // последний показанный этап фонового снимка
 static AiLinkState last_state = AI_LINK_IDLE;
 static AiHistEntry tmp;             // копия одной записи вне критической секции
+static bool vf_open = false;        // видоискатель (camera_viewfinder_*) раскрыт
+static lv_obj_t* vf_hint = nullptr; // подсказка поверх видоискателя
 
 // --- Плашка (как в камере, но своя) ---
 static lv_obj_t* toast = nullptr;
@@ -166,6 +168,9 @@ static void refresh(lv_timer_t*) {
     if (cst >= 0 && cst != ui_cap_stage) {
         ui_cap_stage = cst;
         capture_stage(cst, kb);
+        // Кадр готов (4) или ошибка (5) — снова показывать превью,
+        // если видоискатель открыт (можно сразу переснять)
+        if ((cst == 4 || cst == 5) && vf_open) camera_viewfinder_resume();
     }
 }
 
@@ -242,8 +247,39 @@ static bool capture_busy() {
     return st >= 0 && st <= 3;
 }
 
+static void viewfinder_close() {
+    if (!vf_open) return;
+    camera_viewfinder_close();
+    vf_open = false;
+    if (vf_hint) {
+        lv_obj_delete(vf_hint);
+        vf_hint = nullptr;
+    }
+}
+
 static void action_capture() {
     if (capture_busy()) return;
+
+    // Первое «Сфоткать» — открыть видоискатель: кадр видно ДО съёмки,
+    // OK в режиме видоискателя снимает (см. ai_answer_app_button)
+    if (!vf_open) {
+        if (!camera_viewfinder_open(parent_ref)) {
+            toast_show(lang_str_camera_error(), 2000, lv_color_hex(0xB33A3A));
+            return;
+        }
+        vf_open = true;
+        vf_hint = lv_label_create(parent_ref);
+        lv_label_set_text(vf_hint, lang_str_ai_vf_hint());
+        lv_obj_set_style_text_color(vf_hint, lv_color_white(), 0);
+        lv_obj_set_style_text_font(vf_hint, &lv_font_cyr_14, 0);
+        lv_obj_set_style_bg_color(vf_hint, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(vf_hint, LV_OPA_60, 0);
+        lv_obj_set_style_radius(vf_hint, 8, 0);
+        lv_obj_set_style_pad_all(vf_hint, 4, 0);
+        lv_obj_align(vf_hint, LV_ALIGN_BOTTOM_MID, 0, -6);
+        return;
+    }
+
     if (!camera_app_capture_start()) {
         toast_show(lang_str_camera_error(), 2000, lv_color_hex(0xB33A3A));
         return;
@@ -273,6 +309,8 @@ void ai_answer_app_open(lv_obj_t* parent) {
     focus_idx = 0;
     ui_cap_stage = -1;
     last_state = AI_LINK_IDLE;
+    vf_open = false;
+    vf_hint = nullptr;
 
     lv_obj_set_style_bg_color(parent, lv_color_hex(0x0A1628), 0);
 
@@ -346,6 +384,7 @@ void ai_answer_app_open(lv_obj_t* parent) {
 }
 
 void ai_answer_app_close() {
+    viewfinder_close();   // видоискатель (если открыт) — до сброса parent_ref
     if (timer) {
         lv_timer_del(timer);
         timer = nullptr;
@@ -360,6 +399,14 @@ void ai_answer_app_close() {
 
 void ai_answer_app_button(int button_id, int event) {
     if (event != BTN_EVENT_CLICKED) return;
+
+    // Режим видоискателя: OK — снять, ← — назад в чат; остальное не нужно
+    if (vf_open) {
+        if (capture_busy()) return;   // идёт снимок — не мешаем (закрытие ждало бы)
+        if (button_id == BTN_ID_OK) action_capture();
+        else if (button_id == BTN_ID_LEFT) viewfinder_close();
+        return;
+    }
 
     if (button_id == BTN_ID_LEFT) {
         focus_idx = 0;

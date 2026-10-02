@@ -69,6 +69,7 @@ static void toast_hide() {
 
 static bool preview_active = false;
 static bool saving = false;
+static bool vf_mode = false;   // видоискатель для чата «ИИ» (см. camera_viewfinder_*)
 
 static int cam_brightness = 0;   // -2..2
 static int cam_focus = 512;      // 0..1023
@@ -149,7 +150,7 @@ static void scale_image(const uint16_t* src, int src_w, int src_h,
 
 // --- Preview timer: только выдача кадров и показ готового (декод — в pv_task_fn) ---
 static void refresh_cb(lv_timer_t* timer) {
-    if (!parent_ref || !lbl_status || !preview_active || !canvas || !canvas_buf) return;
+    if (!parent_ref || !preview_active || !canvas || !canvas_buf) return;
 
     // 1) Готовый кадр воркера: показать его и решить, выдавать ли новый.
     //    Всё в одном критическом участке — иначе гонка «ready сброшен,
@@ -178,8 +179,9 @@ static void refresh_cb(lv_timer_t* timer) {
     uint8_t* jpeg_buf = nullptr;
     size_t jpeg_len = 0;
     if (!camera_capture(&jpeg_buf, &jpeg_len)) {
-        lv_label_set_text_fmt(lbl_status, "%s %s",
-                              LV_SYMBOL_WARNING, lang_str_camera_no_camera());
+        if (lbl_status)
+            lv_label_set_text_fmt(lbl_status, "%s %s",
+                                  LV_SYMBOL_WARNING, lang_str_camera_no_camera());
         return;
     }
 
@@ -256,10 +258,16 @@ static inline int af_luma(uint16_t p) {
     return (int)(((p >> 11) & 31) * 3 + ((p >> 5) & 63) * 6 + (p & 31));
 }
 
-static uint32_t measure_sharpness() {
+// Кадр: fresh=true — ждём кадр, снятый ПОСЛЕ последней установки фокуса
+// (иначе можно поймать кадр, экспонировавшийся пока мотор ехал — метрика
+// и сам снимок будут «от старого фокуса»); fresh=false — мотор не двигали,
+// берём готовый кадр сразу (обычный кадр fb_count=2 свежий на ≤1 период).
+static uint32_t measure_sharpness(bool fresh = true) {
     uint8_t* jbuf = nullptr;
     size_t jlen = 0;
-    if (!camera_capture_after(&jbuf, &jlen, af_since_ms)) return 0;
+    bool got = fresh ? camera_capture_after(&jbuf, &jlen, af_since_ms)
+                     : camera_capture(&jbuf, &jlen);
+    if (!got) return 0;
 
     int dw = 0, dh = 0;
     bool ok = jpeg_decode_to_rgb565(jbuf, jlen, temp_buf,
@@ -287,6 +295,8 @@ static uint32_t measure_sharpness() {
 static int run_autofocus(int start_pos, bool fast = false) {
     if (!camera_is_ready() || !temp_buf) return start_pos;
 
+    int at = start_pos;   // где мотор сейчас (для пропуска ожидания свежего кадра)
+
     if (fast) {
         static const int NEAR[5] = {0, -32, 32, -64, 64};
         int best = start_pos;
@@ -295,10 +305,14 @@ static int run_autofocus(int start_pos, bool fast = false) {
         for (int i = 0; i < 5; i++) {
             int p = start_pos + NEAR[i];
             if (p < 0 || p > 1023) continue;
-            camera_set_focus(p);
-            delay(5);
+            bool moved = (p != at);
+            if (moved) {
+                camera_set_focus(p);
+                at = p;
+                delay(5);
+            }
             af_since_ms = millis();
-            uint32_t m = measure_sharpness();
+            uint32_t m = measure_sharpness(moved);
             if (m > bestm) { bestm = m; best = p; at_edge = (NEAR[i] != 0 && abs(NEAR[i]) == 64); }
         }
         if (bestm == 0) {                       // кадров нет — фокус не трогаем
@@ -320,10 +334,14 @@ static int run_autofocus(int start_pos, bool fast = false) {
     uint32_t bestm = 0;
 
     for (int i = 0; i < 8; i++) {
-        camera_set_focus(COARSE[i]);
-        delay(5);                     // мотору на сдвиг
-        af_since_ms = millis();       // кадр должен начаться позже
-        uint32_t m = measure_sharpness();
+        bool moved = (COARSE[i] != at);
+        if (moved) {
+            camera_set_focus(COARSE[i]);
+            at = COARSE[i];
+            delay(5);                     // мотору на сдвиг
+        }
+        af_since_ms = millis();           // кадр должен начаться позже
+        uint32_t m = measure_sharpness(moved);
         if (m > bestm) { bestm = m; best = COARSE[i]; }
     }
 
@@ -338,10 +356,14 @@ static int run_autofocus(int start_pos, bool fast = false) {
     for (int i = 0; i < 4; i++) {
         int p = FINE[i];
         if (p < 0 || p > 1023) continue;
-        camera_set_focus(p);
-        delay(5);
+        bool moved = (p != at);
+        if (moved) {
+            camera_set_focus(p);
+            at = p;
+            delay(5);
+        }
         af_since_ms = millis();
-        uint32_t m = measure_sharpness();
+        uint32_t m = measure_sharpness(moved);
         if (m > bestm) { bestm = m; best = p; }
     }
 
@@ -360,16 +382,14 @@ static int run_autofocus(int start_pos, bool fast = false) {
 //      все три на одной и той же сцене, содержимое кадра не влияет;
 //   3) пик не найден — настоящий перебор (fast; по краю окна — полный).
 // Первый кадр после включения — всегда настоящий перебор (базы ещё нет).
-static int ensure_focus() {
+static int ensure_focus_inner() {
     if (!camera_is_ready() || !temp_buf) return cam_focus;
     if (!focus_learned) return run_autofocus(cam_focus, /*fast=*/true);
 
     // 1) Обычно дистанция не менялась — один кадр и готово
     if (last_af_sharp > 0) {
-        camera_set_focus(cam_focus);
-        delay(5);
         af_since_ms = millis();
-        uint32_t m = measure_sharpness();
+        uint32_t m = measure_sharpness(/*fresh=*/false);   // мотор не двигали
         // 64-битно: суммы резкости бывают до ~10^8, ×100 переполнил бы uint32
         if ((uint64_t)m * 100 >= (uint64_t)last_af_sharp * 80) {
             Serial.printf("AF skip: pos=%d sharp=%u/%u\n",
@@ -381,13 +401,18 @@ static int ensure_focus() {
     // 2) Локальный пик ±64 на текущей сцене
     static const int P[3] = {0, -64, 64};
     uint32_t ms[3] = {0, 0, 0};
+    int at = cam_focus;
     for (int i = 0; i < 3; i++) {
         int p = cam_focus + P[i];
         if (p < 0 || p > 1023) continue;
-        camera_set_focus(p);
-        delay(5);
+        bool moved = (p != at);
+        if (moved) {
+            camera_set_focus(p);
+            at = p;
+            delay(5);
+        }
         af_since_ms = millis();
-        ms[i] = measure_sharpness();
+        ms[i] = measure_sharpness(moved);
     }
     camera_set_focus(cam_focus);
     if (ms[0] > 0 && ms[0] >= ms[1] && ms[0] >= ms[2]) {
@@ -399,6 +424,16 @@ static int ensure_focus() {
 
     // 3) Фокус уехал — настоящий перебор
     return run_autofocus(cam_focus, /*fast=*/true);
+}
+
+// Обёртка с таймингом: «сколько на самом деле ждал АФ» — главный вопрос
+// при жалобах на долгую съёмку (логи видны в pio device monitor).
+static int ensure_focus() {
+    if (!camera_is_ready() || !temp_buf) return cam_focus;
+    uint32_t t0 = millis();
+    int pos = ensure_focus_inner();
+    Serial.printf("AF: pos=%d, %u ms\n", pos, (unsigned)(millis() - t0));
+    return pos;
 }
 
 // --- JPEGENC: запись напрямую в открытый File ---
@@ -427,6 +462,7 @@ static int32_t enc_seek_cb(JPEGE_FILE* f, int32_t pos) {
 // JPEG → декодирование в RGB565 (полное разрешение) → транспонирование
 // → повторное кодирование в JPEG.
 static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_size) {
+    uint32_t t0 = millis();
     FS* fs;
     size_t free_bytes;
 
@@ -517,7 +553,8 @@ static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_si
     }
     free(tbuf);
 
-    Serial.printf("Saved %s (%d bytes, %dx%d)\n", path, (int)(out_size ? *out_size : 0), out_w, out_h);
+    Serial.printf("Saved %s (%d bytes, %dx%d, %u ms)\n", path, (int)(out_size ? *out_size : 0),
+                  out_w, out_h, (unsigned)(millis() - t0));
 
     // Поставить фото в очередь на передачу телефону (HTTP-мост к ИИ)
     ai_link_notify_photo(fs, path);
@@ -543,6 +580,7 @@ static void cap_task_fn(void*) {
     bool ok = false;
     bool tmp_here = false;
     unsigned kb = 0;
+    uint32_t t0 = millis();
 
     Serial.println("cap: start");
     cap_stage = 0;   // инициализация
@@ -560,10 +598,14 @@ static void cap_task_fn(void*) {
         cap_stage = 1;   // фокус: быстрая проверка, иначе перебор
         cam_focus = ensure_focus();
 
-        cap_stage = 2;   // экспозиция
+        cap_stage = 2;   // экспозиция: кадр ТОЛЬКО после осадки мотора —
+                         // fb мог быть снят, пока фокус ехал к лучшей позиции,
+                         // и тогда фото выходит мыльным
+        delay(15);       // осадка VCM
+        uint64_t fresh_ms = millis();
         uint8_t* jb = nullptr;
         size_t jl = 0;
-        if (!camera_capture(&jb, &jl)) break;
+        if (!camera_capture_after(&jb, &jl, fresh_ms)) break;
 
         // Кадр снят — с этого момента камеру можно двигать, идёт сохранение
         cap_stage = 3;
@@ -581,12 +623,19 @@ static void cap_task_fn(void*) {
     cap_kb = kb;
     cap_stage = ok ? 4 : 5;
     cap_task_alive = false;
-    Serial.printf("cap: done ok=%d (%u KB)\n", ok ? 1 : 0, kb);
+    Serial.printf("cap: done ok=%d (%u KB, %u ms)\n",
+                  ok ? 1 : 0, kb, (unsigned)(millis() - t0));
     vTaskDelete(nullptr);
 }
 
 bool camera_app_capture_start() {
-    if (cap_task_alive || parent_ref) return false;   // уже идёт / камера открыта
+    if (cap_task_alive || (parent_ref && !vf_mode)) return false;   // уже идёт / камера открыта
+    if (vf_mode) {
+        // Видоискатель открыт: прекратить выдачу кадров и дождаться воркера —
+        // cap_task работает с теми же fb и temp_buf
+        preview_active = false;
+        wait_preview_idle();
+    }
     cap_task_alive = true;
     cap_kb = 0;
     cap_stage = 0;
@@ -619,6 +668,8 @@ void camera_app_warm_poll() {
 }
 
 void camera_app_open(lv_obj_t* parent) {
+    if (parent_ref) return;   // уже открыта (в т.ч. видоискатель чата «ИИ»)
+
     // Фоновый снимок из чата «ИИ» ещё идёт — двойной camera_init = паника.
     // Редкий случай: подождать окончания (снимок ≤ ~15 с).
     uint32_t t0 = millis();
@@ -708,7 +759,9 @@ void camera_app_open(lv_obj_t* parent) {
     refresh_timer = lv_timer_create(refresh_cb, 100, nullptr);
 }
 
-void camera_app_close() {
+// Общая остановка превью: таймер, воркер, буферы. Камеру НЕ гасим сразу —
+// 60 с «тёплой» (camera_app_warm_poll из loop()).
+static void preview_teardown() {
     if (refresh_timer) {
         lv_timer_del(refresh_timer);
         refresh_timer = nullptr;
@@ -726,8 +779,6 @@ void camera_app_close() {
     }
     pv_stop = false;
 
-    // Камеру НЕ гасим сразу: 60 с «тёплой» — повторное открытие/снимок
-    // без camera_init (~0.5–1 с). Гасит camera_app_warm_poll() из loop().
     if (camera_is_ready()) cam_warm_until = millis() + 60000;
 
     if (canvas_buf) { free(canvas_buf); canvas_buf = nullptr; }
@@ -737,10 +788,14 @@ void camera_app_close() {
     parent_ref = nullptr;
     lbl_status = nullptr;
     canvas = nullptr;
-    toast = nullptr;
-    toast_lbl = nullptr;
     preview_active = false;
     saving = false;
+}
+
+void camera_app_close() {
+    preview_teardown();
+    toast = nullptr;
+    toast_lbl = nullptr;
 }
 
 // Вернуть предпросмотр и убрать плашку через delay_ms
@@ -804,7 +859,11 @@ void camera_app_button(int button_id, int event) {
         uint8_t* jpeg_buf = nullptr;
         size_t jpeg_len = 0;
 
-        if (!camera_capture(&jpeg_buf, &jpeg_len)) {
+        // Свежий кадр после осадки фокуса (см. cap_task_fn) — иначе fb
+        // достаётся из-под мотора, ещё ехавшего к лучшей позиции
+        delay(15);
+        uint64_t fresh_ms = millis();
+        if (!camera_capture_after(&jpeg_buf, &jpeg_len, fresh_ms)) {
             lv_label_set_text_fmt(lbl_status, "%s %s",
                                   LV_SYMBOL_WARNING, lang_str_camera_no_camera());
             toast_set(lang_str_camera_no_camera(), lv_color_hex(0xB33A3A));
@@ -888,4 +947,91 @@ void camera_app_button(int button_id, int event) {
                                   cam_brightness, cam_focus);
         }
     }
+}
+
+// --- Видоискатель для чата «ИИ» ---
+// Живое превью во весь экран поверх чата (без шапки/кнопок камеры):
+// пользователь видит кадр ДО съёмки, кадр делает cap_task по «OK».
+// AF на открытии НЕ гоняем — кадр появляется мгновенно, точный перебор
+// выполнит ensure_focus внутри cap_task.
+
+static void vf_cleanup_partial() {
+    if (refresh_timer) { lv_timer_del(refresh_timer); refresh_timer = nullptr; }
+    if (canvas) { lv_obj_delete(canvas); canvas = nullptr; }
+    if (canvas_buf) { free(canvas_buf); canvas_buf = nullptr; }
+    if (work_buf) { free(work_buf); work_buf = nullptr; }
+    if (temp_buf) { free(temp_buf); temp_buf = nullptr; }
+    if (camera_is_ready()) cam_warm_until = millis() + 60000;
+    parent_ref = nullptr;
+    preview_active = false;
+    vf_mode = false;
+}
+
+bool camera_viewfinder_open(lv_obj_t* parent) {
+    if (!parent) return false;
+
+    // Фоновый снимок ещё идёт — подождать (двойной camera_init = паника)
+    uint32_t t0 = millis();
+    while (cap_task_alive && millis() - t0 < 15000) delay(10);
+    if (cap_task_alive || parent_ref) return false;   // снимок не кончился / камера занята
+
+    parent_ref = parent;
+    vf_mode = true;
+    lbl_status = nullptr;
+    preview_active = false;
+    saving = false;
+    cam_warm_until = 0;   // камера под управлением видоискателя — не глушим
+
+    canvas_stride = lv_draw_buf_width_to_stride(IMG_W, LV_COLOR_FORMAT_RGB565);
+    size_t canvas_size = canvas_stride * IMG_H;
+    canvas_buf = (uint8_t*)ps_malloc(canvas_size);
+    if (!canvas_buf) canvas_buf = (uint8_t*)malloc(canvas_size);
+    work_buf = (uint8_t*)ps_malloc(canvas_size);
+    if (!work_buf) work_buf = (uint8_t*)malloc(canvas_size);
+    if (!canvas_buf || !work_buf) {
+        vf_cleanup_partial();
+        return false;
+    }
+    memset(canvas_buf, 0, canvas_size);
+    memset(work_buf, 0, canvas_size);
+
+    canvas = lv_canvas_create(parent);
+    lv_canvas_set_buffer(canvas, canvas_buf, IMG_W, IMG_H, LV_COLOR_FORMAT_RGB565);
+    lv_obj_align(canvas, LV_ALIGN_TOP_MID, 0, 0);
+
+    if (!camera_init()) {
+        vf_cleanup_partial();
+        return false;
+    }
+
+    temp_buf = (uint8_t*)ps_malloc(AF_W * AF_H * 2);
+    if (!temp_buf) {
+        vf_cleanup_partial();
+        return false;
+    }
+
+    preview_active = true;
+    pv_stop = false;
+    xTaskCreatePinnedToCore(pv_task_fn, "cam_prev", 8192, nullptr, 1, &pv_task, 0);
+    refresh_timer = lv_timer_create(refresh_cb, 100, nullptr);
+    return true;
+}
+
+void camera_viewfinder_close() {
+    if (!vf_mode) return;
+    // Снимок ещё идёт — fb/temp_buf принадлежат cap_task: дождаться,
+    // иначе preview_teardown освободит буферы под ним (паника)
+    uint32_t t0 = millis();
+    while (cap_task_alive && millis() - t0 < 15000) delay(10);
+    preview_teardown();
+    vf_mode = false;
+}
+
+void camera_viewfinder_resume() {
+    // После снимка (cap_task закончил) снова показывать кадры
+    if (vf_mode && !cap_task_alive) preview_active = true;
+}
+
+bool camera_viewfinder_active() {
+    return vf_mode;
 }

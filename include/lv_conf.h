@@ -86,6 +86,13 @@ extern const struct _lv_font_t lv_font_cyr_28;
 
 #define LV_FONT_DEFAULT &lv_font_cyr_14
 
+/* Иконки: LVGL9 отдаёт для части LV_SYMBOL_* кодпоинты FA5 (f304, f7c2),
+   которых нет в fontawesome-regular.ttf (FA4.7) — иначе в шрифте остаётся
+   пустой квадрат. Переопределяем на глифы, реально входящие в наш шрифт
+   (см. scripts/gen_fonts.sh): EDIT → карандаш f040, SD_CARD → диск f0a0. */
+#define LV_SYMBOL_EDIT   "\xEF\x81\x80"  /* 0xF040 — pencil  */
+#define LV_SYMBOL_SD_CARD "\xEF\x82\xA0" /* 0xF0A0 — hdd     */
+
 #define LV_FONT_FMT_TXT_LARGE 0
 #define LV_USE_FONT_COMPRESSED 0
 #define LV_USE_FONT_SUBPX 0
