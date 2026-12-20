@@ -530,10 +530,11 @@ static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_si
                     enc_write_err = false;
                     if (jpg.open(path, enc_open_cb, nullptr, enc_read_cb,
                                  enc_write_cb, enc_seek_cb) == JPEGE_SUCCESS) {
-                        // Q_HIGH + 4:2:0 — заметно быстрее Q_BEST+4:4:4, а для
-                        // OCR важна яркость/края (luma), цвет 4:2:0 не портит.
+                        // Q_HIGH + 4:4:4 — и резко, и с полным цветом (4:2:0 «мазал» цвет →
+                        // воспринималось как «качество кал»). UXGA разрешение
+                        // уже даёт детали; 4:4:4 + Q_HIGH быстрее, чем Q_BEST.
                         if (jpg.encodeBegin(&enc, out_w, out_h, JPEGE_PIXEL_RGB565,
-                                            JPEGE_SUBSAMPLE_420, JPEGE_Q_HIGH) == JPEGE_SUCCESS) {
+                                            JPEGE_SUBSAMPLE_444, JPEGE_Q_HIGH) == JPEGE_SUCCESS) {
                             jpg.addFrame(&enc, (uint8_t*)tbuf, out_w * 2);
                             int32_t total = jpg.close();
                             ok = total > 0 && !enc_write_err;
