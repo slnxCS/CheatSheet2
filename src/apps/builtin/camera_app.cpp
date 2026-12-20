@@ -542,10 +542,11 @@ static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_si
     enc_write_err = false;
     if (jpg.open(path, enc_open_cb, nullptr, enc_read_cb,
                  enc_write_cb, enc_seek_cb) == JPEGE_SUCCESS) {
-        // Q_BEST + 4:4:4 — максимум деталей: края знаков резкие,
-        // цветные подчёркивания/шкалы не размазываются (читает ИИ/OCR)
+        // Q_HIGH + 4:2:0 — заметно быстрее, чем Q_BEST+4:4:4, а для OCR
+        // главное яркость/края (luma), которые 4:2:0 не портит (режется
+        // только цвет). Это убирает большую часть «10 секунд на фото».
         if (jpg.encodeBegin(&enc, out_w, out_h, JPEGE_PIXEL_RGB565,
-                            JPEGE_SUBSAMPLE_444, JPEGE_Q_BEST) == JPEGE_SUCCESS) {
+                            JPEGE_SUBSAMPLE_420, JPEGE_Q_HIGH) == JPEGE_SUCCESS) {
             jpg.addFrame(&enc, (uint8_t*)tbuf, out_w * 2);
             int32_t total = jpg.close();
             ok = total > 0 && !enc_write_err;
@@ -862,10 +863,15 @@ static void cap_poll() {
                                 LV_SYMBOL_REFRESH, lang_str_camera_focusing());
             break;
         case 2:
-        case 3:
             toast_set(lang_str_camera_shooting(), lv_color_hex(0x2C6FBF));
             if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
                                 LV_SYMBOL_REFRESH, lang_str_camera_shooting());
+            break;
+        case 3:
+            // Кадр УЖЕ снят — можно перестать держать камеру, идёт сохранение.
+            toast_set("Снято! Сохранение…", lv_color_hex(0x1B7F3B));
+            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
+                                LV_SYMBOL_OK, "Снято, сохранение…");
             break;
         case 4: {
             char t[64];
