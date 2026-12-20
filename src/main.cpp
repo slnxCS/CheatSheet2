@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include "config/pins.h"
 #include "drivers/display.h"
 #include "drivers/input.h"
@@ -29,6 +31,46 @@
 static bool in_app = false;
 static int current_app_idx = -1;
 static int ai_app_idx = -1;
+
+// --- Софт-павер: deep sleep + включение по кнопке OK ---
+// Ползунок питания на железе хрупкий (ломался не раз). «Выключено» — это
+// deep sleep ESP32 (мкА), а не физический обрыв питания: тогда ползунок
+// можно оставить навсегда во «вкл», а включать/выключать по кнопке OK.
+//   ВКЛ:  нажатие OK (GPIO 21 — RTC-пин, EXT0 wake на LOW) будит из сна.
+//   ВЫКЛ: долгое нажатие OK на домашнем экране уходит в сон.
+// Страховки:
+//   * POWER_OFF_ARM_MS — сразу после пробуждения игнорируем долгое нажатие,
+//     чтобы удержанная для включения кнопка не выключила устройство обратно.
+//   * ждём отпускания OK перед сном, иначе (pin уже LOW) ESP проснётся сразу.
+#define POWER_OFF_ARM_MS  2000
+
+static bool power_off_requested = false;
+
+static void show_power_off_prompt() {
+    lv_obj_t* scr = lv_screen_active();
+    lv_obj_t* lbl = lv_label_create(scr);
+    lv_label_set_text(lbl, "Выключение…\nОтпустите OK");
+    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(lbl);
+}
+
+static void enter_deep_sleep() {
+    Serial.println("Power off: deep sleep, wake on OK (GPIO 21)");
+    Serial.flush();
+    // OK активен-низким уровнем; внутренний pull-up должен сохраниться в RTC.
+    gpio_pullup_en(GPIO_NUM_21);
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_21, 0);  // нажатие OK (LOW) → пробуждение
+    esp_deep_sleep_start();                         // дальше не возвращаемся
+    // не достигается: сон бесконечен до нажатия OK
+    while (true) { delay(1000); }
+}
+
+static void request_power_off() {
+    if (millis() < POWER_OFF_ARM_MS) return;   // не выключать сразу после пробуждения
+    power_off_requested = true;
+    show_power_off_prompt();
+}
 
 static void init_fs() {
     storage_set_constrain(LittleFS.begin(true) ? 0 : -1);
@@ -89,20 +131,55 @@ static void on_button(ButtonId id, ButtonEvent event) {
         return;
     }
 
+    // На домашнем экране: долгое нажатие OK = выключить (deep sleep).
+    if (id == BTN_ID_OK && event == BTN_EVENT_LONG_PRESSED) {
+        request_power_off();
+        return;
+    }
+
     if (event != BTN_EVENT_CLICKED) return;
 
     int selected = home_screen_get_selected();
     int count = home_screen_get_app_count();
     if (count == 0) return;
 
-    int cols = APP_GRID_COLS;
+    // Раскладка сетки неровная: ряды по 3, 4, 3 иконки (APP_GRID_ROW_LENS).
+    // Линейный ±APP_GRID_COLS давал прыжки: со 2-го ряда DOWN попадал не
+    // в начало 3-го ряда, а в конец 2-го. Считаем строку/колонку явно.
+    static const int row_lens[3] = APP_GRID_ROW_LENS;
+
+    int row = 0, col = 0, row_base = 0;
+    for (int r = 0; r < 3; r++) {
+        if (selected < row_base + row_lens[r]) {
+            row = r;
+            col = selected - row_base;
+            break;
+        }
+        row_base += row_lens[r];
+        row = r;          // selected за пределами рядов — держим последнюю строку
+        col = 0;
+    }
 
     switch (id) {
         case BTN_ID_UP:
-            if (selected >= cols) selected -= cols;
+            if (row > 0) {
+                int prev_base = row_base - row_lens[row - 1];
+                int prev_len  = row_lens[row - 1];
+                int tgt = prev_base + (col < prev_len ? col : prev_len - 1);
+                if (tgt < count) selected = tgt;
+            }
             break;
         case BTN_ID_DOWN:
-            if (selected + cols < count) selected += cols;
+            if (row < 2) {
+                int next_base = row_base + row_lens[row];
+                int next_len  = row_lens[row + 1];
+                int tgt = next_base + (col < next_len ? col : next_len - 1);
+                // Ряд неполный (последний ряд обрезан по числу приложений):
+                // если своё место занято/не существует — встаём на крайний левый
+                // свободный слот ряда, а не застреваем наверху.
+                if (tgt >= count) tgt = (next_base < count) ? count - 1 : selected;
+                selected = tgt;
+            }
             break;
         case BTN_ID_LEFT:
             if (selected > 0) selected--;
@@ -127,6 +204,9 @@ void setup() {
     Serial.println("=== CheatSheet2 ===");
     // Причина рестарта: 3=panic, 4=кормление WDT, 9=питание — ловим вылеты
     Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
+    if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+        Serial.println("Woke from deep sleep (OK press)");
+    }
     Serial.printf("CPU freq: %d MHz\n", getCpuFrequencyMhz());
     Serial.printf("Free heap: %u bytes\n", (unsigned)ESP.getFreeHeap());
 
@@ -204,6 +284,17 @@ void loop() {
     unsigned long now = millis();
     lv_tick_inc(now - last_tick);
     last_tick = now;
+
+    if (power_off_requested) {
+        // Не обрабатываем кнопки (иначе отпускание OK откроет приложение).
+        // Спим только после отпускания OK, иначе (pin уже LOW) проснёмся сразу.
+        if (digitalRead(PIN_BTN_OK) == HIGH) {
+            enter_deep_sleep();
+        }
+        lv_timer_handler();   // держим «Выключение…» на экране
+        delay(5);
+        return;
+    }
 
     input_update();
     ui_manager_update();

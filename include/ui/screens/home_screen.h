@@ -6,6 +6,11 @@
 #define APP_ICON_SIZE    50
 #define APP_GRID_COLS    3
 #define APP_GRID_ROWS    4
+// Реальная раскладка сетки иконок — ряды по 3, 4, 3 (см. create_icon_grid).
+// Навигация UP/DOWN в main.cpp обязана учитывать длину рядов, иначе переход
+// со 2-го ряда прыгает в конец строки вместо перехода на 3-й ряд.
+#define APP_GRID_ROW_LENS {3, 4, 3}
+#define APP_GRID_SLOTS    (3 + 4 + 3)
 
 typedef void (*AppLaunchCallback)(int app_index);
 

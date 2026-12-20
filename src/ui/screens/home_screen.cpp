@@ -161,7 +161,7 @@ static void create_icon_grid(lv_obj_t* parent) {
     lv_obj_set_style_radius(grid, 0, 0);
     lv_obj_align(grid, LV_ALIGN_TOP_MID, 0, 28);
 
-    int row_counts[3] = {3, 4, 3};
+    int row_counts[3] = APP_GRID_ROW_LENS;
     int row_h = total_h / 3;
 
     int idx = 0;

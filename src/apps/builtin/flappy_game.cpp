@@ -17,9 +17,12 @@
 #define MAX_PIPES  8
 
 // Physics (tick = 40ms)
+// Было FLAP_VY=-4: суммарный подъём за хлопок = 4+3+2+1 = 10 px, что меньше
+// высоты птицы (12 px) — прыжок визуально отсутствовал. -6 даёт 21 px
+// (около 1.7 высоты птицы), хлопок заметен на глаз и позволяет обходить GAP_H=64.
 #define GRAVITY    1
 #define MAX_FALL   6
-#define FLAP_VY    (-4)
+#define FLAP_VY    (-6)
 
 // Colors (RGB565)
 #define COL_SKY    0x4C9B  // sky blue
