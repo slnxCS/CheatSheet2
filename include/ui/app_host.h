@@ -6,3 +6,4 @@ void app_host_open_index(int idx);  // закрывает текущее при�
 bool app_host_in_app();
 int  app_host_current();
 int  app_host_ai_index();           // индекс экрана «ИИ» в реестре (-1 если нет)
+void app_host_request_power_off();  // запрос выключения (deep sleep)

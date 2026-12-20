@@ -17,6 +17,7 @@
 #include "apps/builtin/tetris_game.h"
 #include "apps/builtin/flappy_game.h"
 #include "apps/builtin/ai_answer_app.h"
+#include "apps/builtin/power_off_app.h"
 #include "services/lang_service.h"
 #include "services/storage_service.h"
 #include "services/battery_service.h"
@@ -70,6 +71,11 @@ static void request_power_off() {
     if (millis() < POWER_OFF_ARM_MS) return;   // не выключать сразу после пробуждения
     power_off_requested = true;
     show_power_off_prompt();
+}
+
+// Публичный вход для приложения «Выключить».
+void app_host_request_power_off() {
+    request_power_off();
 }
 
 static void init_fs() {
@@ -248,6 +254,9 @@ void setup() {
     ai_app_idx = app_registry_add(lang_str_app_ai(), LV_SYMBOL_EDIT,
                                   ai_answer_app_open, ai_answer_app_close,
                                   ai_answer_app_button);
+    app_registry_add("Выключить", LV_SYMBOL_POWER,
+                     power_off_app_open, power_off_app_close,
+                     power_off_app_button);
     Serial.printf("[3/6] Apps registered: %d\n", app_registry_count());
 
     Serial.println("[4/6] UI...");

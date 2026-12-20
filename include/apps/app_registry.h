@@ -2,7 +2,7 @@
 
 #include "apps/app_base.h"
 
-#define MAX_APPS 8
+#define MAX_APPS 9
 
 void app_registry_init();
 int  app_registry_add(const char* name, const char* icon, AppInitFunc init, AppDeinitFunc deinit, AppButtonFunc on_button);
