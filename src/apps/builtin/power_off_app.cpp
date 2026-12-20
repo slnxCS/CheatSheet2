@@ -20,7 +20,7 @@ void power_off_app_open(lv_obj_t* parent) {
 
     // Текст
     lv_obj_t* lbl = lv_label_create(parent);
-    lv_label_set_text(lbl, "Выключение…");
+    lv_label_set_text(lbl, "Сон…");
     lv_obj_set_style_text_color(lbl, theme_color_text(), 0);
     lv_obj_set_style_text_font(lbl, &lv_font_cyr_20, 0);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 10);

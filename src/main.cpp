@@ -5,6 +5,7 @@
 #include "config/pins.h"
 #include "drivers/display.h"
 #include "drivers/input.h"
+#include "drivers/camera_driver.h"
 #include "ui/ui_manager.h"
 #include "ui/screens/home_screen.h"
 #include "apps/app_registry.h"
@@ -50,16 +51,26 @@ static bool power_off_requested = false;
 static void show_power_off_prompt() {
     lv_obj_t* scr = lv_screen_active();
     lv_obj_t* lbl = lv_label_create(scr);
-    lv_label_set_text(lbl, "Выключение…\nОтпустите OK");
+    lv_label_set_text(lbl, "Сон…\nОтпустите OK");
     lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(lbl);
 }
 
 static void enter_deep_sleep() {
-    Serial.println("Power off: deep sleep, wake on OK (GPIO 21)");
+    // На ESP32-S3 esp_deep_sleep_start() с живым WiFi (SoftAP) или активной
+    // камерой (DVP DMA) часто падает в panic → reset вместо сна. Поэтому
+    // штатно глушим сервисы ДО входа в сон и даём LVGL дорисовать экран
+    // и завершить SPI дисплея.
+    Serial.println("Sleep: stopping services...");
+    lv_timer_handler();          // дорисовать «Сон…», завершить DMA дисплея
+    delay(30);                   // дать асинхронному SPI-флашу дисплея финишировать
+    if (wifi_service_running()) wifi_service_stop();
+    if (camera_is_ready()) camera_deinit();
+    Serial.println("Sleep: deep sleep, wake on OK (GPIO 21)");
     Serial.flush();
-    // OK активен-низким уровнем; внутренний pull-up должен сохраниться в RTC.
+    // OK активен-низким уровнем; pull-up задаём на уровне ESP-IDF, чтобы он
+    // пережил deep sleep (RTC GPIO), иначе пин может «плавать» и будить сразу.
     gpio_pullup_en(GPIO_NUM_21);
     esp_sleep_enable_ext0_wakeup(GPIO_NUM_21, 0);  // нажатие OK (LOW) → пробуждение
     esp_deep_sleep_start();                         // дальше не возвращаемся
@@ -254,7 +265,7 @@ void setup() {
     ai_app_idx = app_registry_add(lang_str_app_ai(), LV_SYMBOL_EDIT,
                                   ai_answer_app_open, ai_answer_app_close,
                                   ai_answer_app_button);
-    app_registry_add("Выключить", LV_SYMBOL_POWER,
+    app_registry_add("Сон", LV_SYMBOL_POWER,
                      power_off_app_open, power_off_app_close,
                      power_off_app_button);
     Serial.printf("[3/6] Apps registered: %d\n", app_registry_count());
