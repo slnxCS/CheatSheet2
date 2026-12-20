@@ -149,8 +149,17 @@ static void scale_image(const uint16_t* src, int src_w, int src_h,
 }
 
 // --- Preview timer: только выдача кадров и показ готового (декод — в pv_task_fn) ---
+static void cap_poll();   // опрос этапов фоновой съёмки (определён ниже)
 static void refresh_cb(lv_timer_t* timer) {
-    if (!parent_ref || !preview_active || !canvas || !canvas_buf) return;
+    if (!parent_ref || !canvas || !canvas_buf) return;
+
+    // Во время фоновой съёмки превью не выдаём — только опрашиваем этапы
+    if (saving) {
+        cap_poll();
+        return;
+    }
+
+    if (!preview_active) return;
 
     // 1) Готовый кадр воркера: показать его и решить, выдавать ли новый.
     //    Всё в одном критическом участке — иначе гонка «ready сброшен,
@@ -629,10 +638,10 @@ static void cap_task_fn(void*) {
 }
 
 bool camera_app_capture_start() {
-    if (cap_task_alive || (parent_ref && !vf_mode)) return false;   // уже идёт / камера открыта
-    if (vf_mode) {
-        // Видоискатель открыт: прекратить выдачу кадров и дождаться воркера —
-        // cap_task работает с теми же fb и temp_buf
+    if (cap_task_alive) return false;   // уже идёт
+    // Приложение камеры или видоискатель открыты: прекратить выдачу кадров
+    // превью и дождаться воркера — cap_task работает с теми же fb и temp_buf.
+    if (parent_ref) {
         preview_active = false;
         wait_preview_idle();
     }
@@ -723,6 +732,23 @@ void camera_app_open(lv_obj_t* parent) {
     lv_obj_set_style_pad_all(lbl_status, 4, 0);
     lv_obj_align(lbl_status, LV_ALIGN_TOP_MID, 0, 8);
 
+    // Подсказка по кнопкам внизу — интерфейс понятен без инструкции.
+    // OK — снимок, ▲▼ — яркость, ◄► — фокус, долгое нажатие — режим кадра.
+    lv_obj_t* help = lv_label_create(parent);
+    // Стрелки — DejaVu U+2190..2193 (есть в шрифте), не LV_SYMBOL_*:
+    // последние (0xF046..0xF049) в шрифт не входят и дали бы квадраты □.
+    lv_label_set_text(help,
+                      LV_SYMBOL_IMAGE " OK снимок   "
+                      "↑ ↓ яркость   "
+                      "← → фокус");
+    lv_obj_set_style_text_color(help, lv_color_white(), 0);
+    lv_obj_set_style_text_font(help, &lv_font_cyr_12, 0);
+    lv_obj_set_style_bg_color(help, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(help, LV_OPA_60, 0);
+    lv_obj_set_style_radius(help, 8, 0);
+    lv_obj_set_style_pad_all(help, 4, 0);
+    lv_obj_align(help, LV_ALIGN_BOTTOM_MID, 0, -6);
+
     // Init camera
     if (!camera_init()) {
         lv_label_set_text_fmt(lbl_status, "%s %s",
@@ -798,6 +824,70 @@ void camera_app_close() {
     toast_lbl = nullptr;
 }
 
+// --- Съёмка в фоне (cap_task) с опросом этапов из LVGL ---
+// Приложение камеры раньше снимало В ПОТОКЕ LVGL: ensure_focus (0.7–2.6 с)
+// + save_photo (полный декод UXGA + транспонирование + перекодирование Q_BEST,
+// несколько секунд) замораживали интерфейс. Теперь съёмку делает cap_task на
+// ядре 1, а LVGL раз в тик опрашивает cap_stage и рисует плашки/статус.
+
+static int last_cap_stage = -1;
+
+static void toast_hide_delayed(uint32_t delay_ms) {
+    lv_timer_t* t = lv_timer_create([](lv_timer_t* timer) {
+        lv_timer_del(timer);
+        toast_hide();
+    }, delay_ms, nullptr);
+    (void)t;
+}
+
+// Завершение съёмки: вернуть управление и предпросмотр, спрятать плашку позже
+static void finish_capture() {
+    saving = false;
+    last_cap_stage = -1;
+    preview_active = true;          // превью сразу живо, плашка поверх
+    toast_hide_delayed(2000);
+}
+
+// Опрос этапов cap_task; вызывается из refresh_cb, пока saving.
+static void cap_poll() {
+    unsigned kb = 0;
+    int st = camera_app_capture_poll(&kb);
+    if (st == last_cap_stage) return;   // этап не менялся — не трогаем плашку
+    last_cap_stage = st;
+
+    switch (st) {
+        case 1:
+            toast_set(lang_str_camera_focusing(), lv_color_hex(0x2C6FBF));
+            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
+                                LV_SYMBOL_REFRESH, lang_str_camera_focusing());
+            break;
+        case 2:
+        case 3:
+            toast_set(lang_str_camera_shooting(), lv_color_hex(0x2C6FBF));
+            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
+                                LV_SYMBOL_REFRESH, lang_str_camera_shooting());
+            break;
+        case 4: {
+            char t[64];
+            snprintf(t, sizeof(t), "%s (%u KB)",
+                     lang_str_camera_captured(), kb);
+            toast_set(t, lv_color_hex(0x1B7F3B));
+            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s OK! (%u KB)",
+                                LV_SYMBOL_OK, kb);
+            finish_capture();
+            break;
+        }
+        case 5:
+            toast_set(lang_str_camera_error(), lv_color_hex(0xB33A3A));
+            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
+                                LV_SYMBOL_WARNING, lang_str_camera_error());
+            finish_capture();
+            break;
+        default:   // 0 = инициализация
+            break;
+    }
+}
+
 // Вернуть предпросмотр и убрать плашку через delay_ms
 static void schedule_resume(uint32_t delay_ms) {
     lv_timer_t* t = lv_timer_create([](lv_timer_t* timer) {
@@ -831,85 +921,23 @@ void camera_app_button(int button_id, int event) {
 
     if (event != BTN_EVENT_CLICKED) return;
 
+    if (saving) return;   // во время съёмки управление недоступно
+
     if (button_id == BTN_ID_OK) {
-        if (saving) return;
-
-        preview_active = false;
-        saving = true;
-
-        // Дождаться воркера: он держит fb камеры и использует temp_buf
-        wait_preview_idle();
-
-        // 1) Фокус: быстрая проверка «ещё годный» (~0.2–0.7 с), полный
-        //    перебор только если фокус уехал. Плашка появляется мгновенно:
-        //    видно, что нажатие сработало.
-        toast_set(lang_str_camera_focusing(), lv_color_hex(0x2C6FBF));
-        lv_label_set_text_fmt(lbl_status, "%s %s",
-                              LV_SYMBOL_REFRESH, lang_str_camera_focusing());
-        lv_refr_now(lv_display_get_default());
-        cam_focus = ensure_focus();
-
-        // 2) Кадр: плашка «Снимаю…»; «Снято» — ТОЛЬКО после экспозиции,
-        //    чтобы было видно момент, когда камеру можно двигать.
+        // Запустить съёмку в ФОНЕ (cap_task на ядре 1) — UI не замирает.
+        // Этапы обновляются в refresh_cb → cap_poll.
+        last_cap_stage = -1;
         toast_set(lang_str_camera_shooting(), lv_color_hex(0x2C6FBF));
-        lv_label_set_text_fmt(lbl_status, "%s %s",
-                              LV_SYMBOL_REFRESH, lang_str_camera_shooting());
         lv_refr_now(lv_display_get_default());
-
-        uint8_t* jpeg_buf = nullptr;
-        size_t jpeg_len = 0;
-
-        // Свежий кадр после осадки фокуса (см. cap_task_fn) — иначе fb
-        // достаётся из-под мотора, ещё ехавшего к лучшей позиции
-        delay(15);
-        uint64_t fresh_ms = millis();
-        if (!camera_capture_after(&jpeg_buf, &jpeg_len, fresh_ms)) {
-            lv_label_set_text_fmt(lbl_status, "%s %s",
-                                  LV_SYMBOL_WARNING, lang_str_camera_no_camera());
-            toast_set(lang_str_camera_no_camera(), lv_color_hex(0xB33A3A));
+        saving = true;
+        if (!camera_app_capture_start()) {
+            saving = false;
+            preview_active = true;
+            toast_set(lang_str_camera_error(), lv_color_hex(0xB33A3A));
             schedule_resume(1500);
             return;
         }
-
-        // Экспозиция сделана — дальше камеру можно не держать неподвижно
-        toast_set(lang_str_camera_captured(), lv_color_hex(0x1B7F3B));
-        lv_label_set_text_fmt(lbl_status, "%s %s",
-                              LV_SYMBOL_REFRESH, lang_str_camera_captured());
-        lv_refr_now(lv_display_get_default());
-
-        // Показать захват на экране (1/4 scale, как предпросмотр)
-        int dec_w = 0, dec_h = 0;
-        if (jpeg_decode_to_rgb565(jpeg_buf, jpeg_len,
-                                  temp_buf, AF_W, AF_H, AF_W * 2, 4,
-                                  &dec_w, &dec_h)) {
-            if (dec_w > 0 && dec_h > 0) {
-                scale_image((uint16_t*)temp_buf, dec_w, dec_h,
-                            (uint16_t*)canvas_buf, IMG_W, IMG_H, canvas_stride);
-                lv_obj_invalidate(canvas);
-            }
-        }
-
-        // Сохранить: декодировать + транспонировать (как предпросмотр)
-        // + закодировать в JPEG. Полное разрешение, несколько секунд.
-        lv_label_set_text_fmt(lbl_status, "%s ...", LV_SYMBOL_REFRESH);
-
-        size_t saved_size = 0;
-        if (save_photo(jpeg_buf, jpeg_len, &saved_size)) {
-            char t[64];
-            snprintf(t, sizeof(t), "%s (%u KB)",
-                     lang_str_camera_captured(), (unsigned)(saved_size / 1024));
-            toast_set(t, lv_color_hex(0x1B7F3B));
-            lv_label_set_text_fmt(lbl_status, "%s OK! (%u KB)",
-                                  LV_SYMBOL_OK, (unsigned)(saved_size / 1024));
-        } else {
-            toast_set(lang_str_camera_error(), lv_color_hex(0xB33A3A));
-            lv_label_set_text_fmt(lbl_status, "%s %s",
-                                  LV_SYMBOL_WARNING, lang_str_camera_error());
-        }
-
-        camera_release();
-        schedule_resume(2000);
-
+        // cap_poll продолжит: плашки этапов + «Снято» по готовности
     } else if (button_id == BTN_ID_UP) {
         // Яркость +
         if (cam_brightness < 2) {
