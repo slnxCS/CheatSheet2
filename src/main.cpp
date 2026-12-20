@@ -2,6 +2,8 @@
 #include <esp_system.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include "fonts/fonts.h"
 #include "config/pins.h"
 #include "drivers/display.h"
 #include "drivers/input.h"
@@ -69,9 +71,13 @@ static void enter_deep_sleep() {
     if (camera_is_ready()) camera_deinit();
     Serial.println("Sleep: deep sleep, wake on OK (GPIO 21)");
     Serial.flush();
-    // OK активен-низким уровнем; pull-up задаём на уровне ESP-IDF, чтобы он
-    // пережил deep sleep (RTC GPIO), иначе пин может «плавать» и будить сразу.
+    // OK активен-низким уровнем. Pull-up задаём через RTC-API (driver/rtc_io.h) —
+    // именно он переживает deep sleep. Если оставить только gpio_pullup_en,
+    // на некоторых S3 пин во сне «плавает» LOW и EXT0 будит мгновенно → это
+    // выглядит как перезагрузка (а не как сон).
     gpio_pullup_en(GPIO_NUM_21);
+    rtc_gpio_pullup_en(GPIO_NUM_21);
+    rtc_gpio_pulldown_dis(GPIO_NUM_21);
     esp_sleep_enable_ext0_wakeup(GPIO_NUM_21, 0);  // нажатие OK (LOW) → пробуждение
     esp_deep_sleep_start();                         // дальше не возвращаемся
     // не достигается: сон бесконечен до нажатия OK
@@ -84,9 +90,48 @@ static void request_power_off() {
     show_power_off_prompt();
 }
 
-// Публичный вход для приложения «Выключить».
+// Публичный вход для приложения «Сон».
 void app_host_request_power_off() {
     request_power_off();
+}
+
+// --- Диагностика на экране (юзер не подключает USB) ---
+// Показывает причину последней перезагрузки в правом верхнем углу ~5 с,
+// чтобы понять: deep sleep реально падает в panic или просто просыпается
+// мгновенно (тоже выглядит как «перезагрузка»).
+static lv_obj_t* boot_diag_label = nullptr;
+
+static const char* reset_reason_name(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:   return "Power-on";
+        case ESP_RST_EXT:       return "External";
+        case ESP_RST_SW:        return "SW reset/panic";
+        case ESP_RST_PANIC:     return "Panic";
+        case ESP_RST_INT_WDT:   return "Int WDT";
+        case ESP_RST_TASK_WDT:  return "Task WDT";
+        case ESP_RST_WDT:       return "WDT";
+        case ESP_RST_DEEPSLEEP: return "Deep sleep wake";
+        case ESP_RST_BROWNOUT:  return "Brownout";
+        default:                return "Unknown";
+    }
+}
+
+static void boot_diag_hide(lv_timer_t* t) {
+    if (boot_diag_label) { lv_obj_delete(boot_diag_label); boot_diag_label = nullptr; }
+    lv_timer_del(t);
+}
+
+static void show_boot_reset_diagnostic() {
+    lv_obj_t* scr = lv_screen_active();
+    lv_obj_t* lbl = lv_label_create(scr);
+    lv_label_set_text_fmt(lbl, "rst: %s",
+                          reset_reason_name(esp_reset_reason()));
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFAA00), 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_cyr_12, 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_RIGHT, -6, 2);
+    boot_diag_label = lbl;
+    lv_timer_t* tm = lv_timer_create(boot_diag_hide, 5000, NULL);
+    lv_timer_set_repeat_count(tm, 1);
 }
 
 static void init_fs() {
@@ -296,6 +341,10 @@ void setup() {
     wifi_service_init();
     ai_link_init();
     Serial.println("[7/7] WiFi + AI link DONE");
+
+    // Короткая метка причины загрузки (правый верх) — чтобы без USB понять,
+    // почему устройство оказалось здесь: сон-пробуждение или паника.
+    show_boot_reset_diagnostic();
 }
 
 static unsigned long last_tick = 0;
