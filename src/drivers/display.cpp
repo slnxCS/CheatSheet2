@@ -102,11 +102,13 @@ void display_set_brightness(uint8_t percent) {
 }
 
 void display_sleep() {
-    // DISPOFF (0x28) затем SLPIN (0x10): дисплей гаснет, драйвер уходит в сон.
+    // Сначала заливаем GRAM чёрным, чтобы на панели НЕ висела картинка «Сон…».
+    // Затем DISPOFF (0x28) + SLPIN (0x10): драйвер гаснет и уходит в сон.
     // tft.begin() при следующей загрузке сам отправит SLPOUT (0x11) и разбудит.
+    tft.fillScreen(TFT_BLACK);        // грамматика: панель показывает чёрный
     tft.startWrite();
-    tft.writecommand(0x28);   // DISPOFF
-    tft.writecommand(0x10);   // SLPIN
+    tft.writecommand(0x28);   // DISPOFF — отключить вывод на панель
+    tft.writecommand(0x10);   // SLPIN — драйвер в режим сна
     tft.endWrite();
 }
 
