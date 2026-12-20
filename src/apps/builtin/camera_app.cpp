@@ -93,7 +93,7 @@ static portMUX_TYPE pv_mux = portMUX_INITIALIZER_UNLOCKED;
 // Транспонирование (оси X/Y swapped — сенсор физически повёрнут) +
 // вписывание (fit) или заполнение экрана (fill) с сохранением пропорций.
 // fill: картинка идёт во всю ширину, лишнее сверху/снизу обрезается по центру.
-static void scale_image(const uint16_t* src, int src_w, int src_h,
+static void scale_image(const uint16_t* src, int src_w, int src_h, int src_stride,
                         uint16_t* dst, int dst_w, int dst_h, uint32_t dst_stride) {
     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
 
@@ -143,7 +143,11 @@ static void scale_image(const uint16_t* src, int src_w, int src_h,
             if (src_x >= src_w) src_x = src_w - 1;
             if (src_y >= src_h) src_y = src_h - 1;
 
-            dst_row[dx] = src[src_y * src_w + src_x];
+            // Шаг строки буфера (src_stride) может отличаться от ширины кадра
+            // (src_w): temp_buf зарезервирован на AF_W пикселей, а реальная
+            // ширина кадра после декода меньше (напр. HD → 320 при AF_W=400).
+            // Раньше читали по src_w — строки «съезжали» → шум в превью.
+            dst_row[dx] = src[src_y * src_stride + src_x];
         }
     }
 }
@@ -232,7 +236,7 @@ static void pv_task_fn(void* arg) {
                                         AF_W, AF_H, AF_W * 2, 4, &dw, &dh);
         camera_release();   // fb можно вернуть сразу после декода
         if (ok && dw > 0 && dh > 0) {
-            scale_image((uint16_t*)temp_buf, dw, dh,
+            scale_image((uint16_t*)temp_buf, dw, dh, AF_W,
                         (uint16_t*)work_buf, IMG_W, IMG_H, canvas_stride);
         }
 
