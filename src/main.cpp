@@ -67,6 +67,8 @@ static void enter_deep_sleep() {
     Serial.println("Sleep: stopping services...");
     lv_timer_handler();          // дорисовать «Сон…», завершить DMA дисплея
     delay(30);                   // дать асинхронному SPI-флашу дисплея финишировать
+    display_sleep();             // погасить ST7789 в чёрный (DISPOFF+SLPIN)
+    delay(5);                    // дать командам дисплея уйти по SPI
     if (wifi_service_running()) wifi_service_stop();
     if (camera_is_ready()) camera_deinit();
     Serial.println("Sleep: deep sleep, wake on OK (GPIO 21)");

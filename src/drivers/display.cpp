@@ -101,6 +101,15 @@ void display_set_brightness(uint8_t percent) {
 #endif
 }
 
+void display_sleep() {
+    // DISPOFF (0x28) затем SLPIN (0x10): дисплей гаснет, драйвер уходит в сон.
+    // tft.begin() при следующей загрузке сам отправит SLPOUT (0x11) и разбудит.
+    tft.startWrite();
+    tft.writecommand(0x28);   // DISPOFF
+    tft.writecommand(0x10);   // SLPIN
+    tft.endWrite();
+}
+
 lv_display_t* display_get_lvgl() {
     return lvgl_display;
 }
