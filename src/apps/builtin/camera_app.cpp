@@ -467,9 +467,14 @@ static int32_t enc_seek_cb(JPEGE_FILE* f, int32_t pos) {
     return fp && fp->seek((uint32_t)pos) ? pos : -1;
 }
 
-// Сохранить фото в той же ориентации, что и предпросмотр:
-// JPEG → декодирование в RGB565 (полное разрешение) → транспонирование
-// → повторное кодирование в JPEG.
+// Причина последней ошибки/состояния сохранения — показываем на экране
+// (у пользователя нет USB-лога). Пусто = всё ок (правильный поворот).
+static char cap_err_reason[48] = "";
+
+// Сохранить фото. Сначала — с правильной ориентацией (JPEG → RGB565 →
+// транспонирование → повторное кодирование). Если тяжёлый путь падает
+// (нет PSRAM/декод/кодирование) — запасной вариант: сырой JPEG как есть,
+// чтобы фото ВСЕГДА получилось (ориентация тогда не выправлена).
 static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_size) {
     uint32_t t0 = millis();
     FS* fs;
@@ -492,38 +497,6 @@ static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_si
         fs->mkdir("/images");
     }
 
-    // Q_BEST + 4:4:4 дают файл крупнее исходного — закладываем запас 256 КБ
-    if (free_bytes < jpeg_len * 2 + 262144) {
-        Serial.printf("not enough space (%u free, need %u)\n",
-                      (unsigned)free_bytes, (unsigned)(jpeg_len * 2 + 65536));
-        return false;
-    }
-
-    // Узнать размеры исходника
-    int src_w = 0, src_h = 0;
-    if (!jpeg_open(jpeg_data, jpeg_len, &src_w, &src_h)) return false;
-
-    // Транспонированный кадр: ширина = высота сенсора (1200),
-    // высота = ширина сенсора (1600). ~3.84 MB в PSRAM.
-    int out_w = src_h;
-    int out_h = src_w;
-    size_t buf_size = (size_t)out_w * out_h * 2;
-
-    uint16_t* tbuf = (uint16_t*)ps_malloc(buf_size);
-    if (!tbuf) {
-        Serial.println("save: no PSRAM for rotation buffer");
-        return false;
-    }
-    memset(tbuf, 0, buf_size);
-
-    if (!jpeg_decode_to_rgb565(jpeg_data, jpeg_len, (uint8_t*)tbuf,
-                               out_w, out_h, out_w * 2, 0,
-                               nullptr, nullptr, true)) {
-        Serial.println("save: decode failed");
-        free(tbuf);
-        return false;
-    }
-
     // Имя файла от часов (время присылает телефон); без localtime() —
     // он падал в newlib-замке, см. time_service.h
     char ts[16];
@@ -531,42 +504,85 @@ static bool save_photo(const uint8_t* jpeg_data, size_t jpeg_len, size_t* out_si
     time_ymdhms(ts, sizeof(ts));
     snprintf(path, sizeof(path), "/images/%s.jpg", ts);
 
-    File f = fs->open(path, FILE_WRITE);
-    if (!f) { free(tbuf); return false; }
-
-    static JPEGENC jpg;   // ~4KB — держим в статике, не на стеке
-    JPEGENCODE enc;
-    bool ok = false;
-
-    enc_file = &f;
-    enc_write_err = false;
-    if (jpg.open(path, enc_open_cb, nullptr, enc_read_cb,
-                 enc_write_cb, enc_seek_cb) == JPEGE_SUCCESS) {
-        // Q_HIGH + 4:2:0 — заметно быстрее, чем Q_BEST+4:4:4, а для OCR
-        // главное яркость/края (luma), которые 4:2:0 не портит (режется
-        // только цвет). Это убирает большую часть «10 секунд на фото».
-        if (jpg.encodeBegin(&enc, out_w, out_h, JPEGE_PIXEL_RGB565,
-                            JPEGE_SUBSAMPLE_420, JPEGE_Q_HIGH) == JPEGE_SUCCESS) {
-            jpg.addFrame(&enc, (uint8_t*)tbuf, out_w * 2);
-            int32_t total = jpg.close();
-            ok = total > 0 && !enc_write_err;
-            if (ok && out_size) *out_size = (size_t)total;
+    // --- Путь 1: правильная ориентация (декод + транспонирование + кодирование) ---
+    int src_w = 0, src_h = 0;
+    if (jpeg_open(jpeg_data, jpeg_len, &src_w, &src_h)) {
+        int out_w = src_h;
+        int out_h = src_w;
+        size_t buf_size = (size_t)out_w * out_h * 2;
+        uint16_t* tbuf = (uint16_t*)ps_malloc(buf_size);
+        if (tbuf) {
+            memset(tbuf, 0, buf_size);
+            bool decoded = jpeg_decode_to_rgb565(jpeg_data, jpeg_len,
+                                                 (uint8_t*)tbuf, out_w, out_h,
+                                                 out_w * 2, 0, nullptr, nullptr, true);
+            if (decoded) {
+                File f = fs->open(path, FILE_WRITE);
+                if (f) {
+                    static JPEGENC jpg;   // ~4KB — в статике, не на стеке
+                    JPEGENCODE enc;
+                    bool ok = false;
+                    enc_file = &f;
+                    enc_write_err = false;
+                    if (jpg.open(path, enc_open_cb, nullptr, enc_read_cb,
+                                 enc_write_cb, enc_seek_cb) == JPEGE_SUCCESS) {
+                        // Q_HIGH + 4:2:0 — заметно быстрее Q_BEST+4:4:4, а для
+                        // OCR важна яркость/края (luma), цвет 4:2:0 не портит.
+                        if (jpg.encodeBegin(&enc, out_w, out_h, JPEGE_PIXEL_RGB565,
+                                            JPEGE_SUBSAMPLE_420, JPEGE_Q_HIGH) == JPEGE_SUCCESS) {
+                            jpg.addFrame(&enc, (uint8_t*)tbuf, out_w * 2);
+                            int32_t total = jpg.close();
+                            ok = total > 0 && !enc_write_err;
+                            if (ok && out_size) *out_size = (size_t)total;
+                        }
+                    }
+                    enc_file = nullptr;
+                    f.close();
+                    free(tbuf);
+                    if (ok) {
+                        cap_err_reason[0] = 0;   // всё ок, поворот правильный
+                        Serial.printf("Saved %s (%u B, %ux%u, %u ms)\n", path,
+                                      out_size ? (unsigned)*out_size : 0u,
+                                      out_w, out_h, (unsigned)(millis() - t0));
+                        ai_link_notify_photo(fs, path);
+                        return true;
+                    }
+                    fs->remove(path);   // битый/недописанный — уберём
+                } else {
+                    snprintf(cap_err_reason, sizeof(cap_err_reason), "не открыть файл");
+                }
+            } else {
+                snprintf(cap_err_reason, sizeof(cap_err_reason), "декод не прошёл");
+                free(tbuf);
+            }
+        } else {
+            snprintf(cap_err_reason, sizeof(cap_err_reason), "нет PSRAM");
         }
     }
-    enc_file = nullptr;
-    f.close();
-    if (!ok) {
-        fs->remove(path);  // не оставляем битый/недописанный файл
-        free(tbuf);
-        Serial.println("save: encode/write failed, partial file removed");
+
+    // --- Путь 2 (запасной): сырой JPEG как есть — фото всегда получается ---
+    if (free_bytes < jpeg_len + 65536) {
+        snprintf(cap_err_reason, sizeof(cap_err_reason), "нет места");
+        Serial.printf("save: no space (%u free)\n", (unsigned)free_bytes);
         return false;
     }
-    free(tbuf);
-
-    Serial.printf("Saved %s (%d bytes, %dx%d, %u ms)\n", path, (int)(out_size ? *out_size : 0),
-                  out_w, out_h, (unsigned)(millis() - t0));
-
-    // Поставить фото в очередь на передачу телефону (HTTP-мост к ИИ)
+    File f = fs->open(path, FILE_WRITE);
+    if (!f) {
+        snprintf(cap_err_reason, sizeof(cap_err_reason), "не открыть файл");
+        return false;
+    }
+    size_t wr = f.write(jpeg_data, jpeg_len);
+    f.close();
+    if (wr != jpeg_len) {
+        fs->remove(path);
+        snprintf(cap_err_reason, sizeof(cap_err_reason), "нет места");
+        return false;
+    }
+    if (out_size) *out_size = wr;
+    // Ориентация не выправлена — телефон повернёт при показе/передаче в ИИ
+    snprintf(cap_err_reason, sizeof(cap_err_reason), "поворот в приложении");
+    Serial.printf("Saved raw %s (%u B, %u ms) — rotated in app\n",
+                  path, (unsigned)wr, (unsigned)(millis() - t0));
     ai_link_notify_photo(fs, path);
     return true;
 }
@@ -594,6 +610,7 @@ static void cap_task_fn(void*) {
 
     Serial.println("cap: start");
     cap_stage = 0;   // инициализация
+    cap_err_reason[0] = 0;   // сброс причины прошлой ошибки
 
     do {
         if (!camera_is_ready()) {
@@ -875,8 +892,13 @@ static void cap_poll() {
             break;
         case 4: {
             char t[64];
-            snprintf(t, sizeof(t), "%s (%u KB)",
-                     lang_str_camera_captured(), kb);
+            if (cap_err_reason[0]) {   // запасной путь: фото сырое (повёрнуто)
+                snprintf(t, sizeof(t), "Снято (%u KB)\n%s",
+                         kb, cap_err_reason);
+            } else {
+                snprintf(t, sizeof(t), "%s (%u KB)",
+                         lang_str_camera_captured(), kb);
+            }
             toast_set(t, lv_color_hex(0x1B7F3B));
             if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s OK! (%u KB)",
                                 LV_SYMBOL_OK, kb);
@@ -885,8 +907,11 @@ static void cap_poll() {
         }
         case 5:
             toast_set(lang_str_camera_error(), lv_color_hex(0xB33A3A));
-            if (lbl_status) lv_label_set_text_fmt(lbl_status, "%s %s",
-                                LV_SYMBOL_WARNING, lang_str_camera_error());
+            if (lbl_status)
+                lv_label_set_text_fmt(lbl_status, "%s %s",
+                    LV_SYMBOL_WARNING,
+                    cap_err_reason[0] ? cap_err_reason
+                                      : lang_str_camera_error());
             finish_capture();
             break;
         default:   // 0 = инициализация

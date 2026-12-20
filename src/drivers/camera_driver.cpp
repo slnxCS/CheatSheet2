@@ -62,7 +62,11 @@ bool camera_init() {
     config.pixel_format = PIXFORMAT_JPEG;
 
     if (psramFound()) {
-        config.frame_size = FRAMESIZE_UXGA;  // 1600x1200
+        // UXGA (1600x1200) перегружал PSRAM и процессор: превью лагало, а
+        // save_photo выделял tbuf 3.84 МБ и «падал» через ~6 с. HD (1280x720)
+        // заметно легче: превью декодится быстрее, tbuf при сохранении ~1.8 МБ,
+        // кодирование короче. Для OCR-шпаргалки резкости хватает.
+        config.frame_size = FRAMESIZE_HD;   // 1280x720
         config.jpeg_quality = 4;              // 0-63, меньше = качественнее: мелкий текст детальнее
         config.fb_count = 2;
         config.grab_mode = CAMERA_GRAB_LATEST;
@@ -101,7 +105,7 @@ bool camera_init() {
     }
 
     cam_ready = true;
-    Serial.println("Camera OK (UXGA 1600x1200)");
+    Serial.println("Camera OK (HD 1280x720)");
     return true;
 }
 
