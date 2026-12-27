@@ -19,14 +19,15 @@ static bool btnLongFired[BTN_COUNT] = {false};
 // Repeat-fire state for directional buttons
 static bool btnRepeatActive[BTN_COUNT] = {false};
 static bool btnRepeatFired[BTN_COUNT] = {false};   // хоть один повтор был — подавить CLICKED на отпускании
+static bool btnClickOnPress[BTN_COUNT] = {false};
 static uint32_t btnLastRepeat[BTN_COUNT] = {0};
 
 static ButtonCallback userCallback = nullptr;
 
-static const uint32_t DEBOUNCE_MS = 20;
+static const uint32_t DEBOUNCE_MS = 8;
 static const uint32_t LONG_PRESS_MS = 550;
-static const uint32_t REPEAT_DELAY_MS = 300;   // delay before repeat starts
-static const uint32_t REPEAT_RATE_MS = 80;     // interval between repeats
+static const uint32_t REPEAT_DELAY_MS = 180;   // delay before repeat starts
+static const uint32_t REPEAT_RATE_MS = 45;     // interval between repeats
 
 static bool is_nav_button(int i) {
     return i == BTN_ID_UP || i == BTN_ID_DOWN ||
@@ -43,6 +44,7 @@ void input_init() {
         btnLongFired[i] = false;
         btnRepeatActive[i] = false;
         btnRepeatFired[i] = false;
+        btnClickOnPress[i] = false;
         btnLastRepeat[i] = 0;
     }
 }
@@ -71,15 +73,21 @@ void input_update() {
                     btnLongFired[i] = false;
                     btnRepeatActive[i] = false;
                     btnRepeatFired[i] = false;
+                    btnClickOnPress[i] = is_nav_button(i);
                     btnLastRepeat[i] = now;
                     if (userCallback) userCallback((ButtonId)i, BTN_EVENT_PRESSED);
+                    // Directional controls act on the press, so the UI does
+                    // not wait for release. OK keeps its short/long semantics.
+                    if (btnClickOnPress[i] && userCallback)
+                        userCallback((ButtonId)i, BTN_EVENT_CLICKED);
                 } else {
                     // Button released: лишний CLICKED не нужен, если был
                     // long или автоповтор уже накликал шагов
                     btnRepeatActive[i] = false;
-                    if (!btnLongFired[i] && !btnRepeatFired[i] && userCallback) {
+                    if (!btnClickOnPress[i] && !btnLongFired[i] && !btnRepeatFired[i] && userCallback) {
                         userCallback((ButtonId)i, BTN_EVENT_CLICKED);
                     }
+                    btnClickOnPress[i] = false;
                     if (userCallback) userCallback((ButtonId)i, BTN_EVENT_RELEASED);
                 }
             }

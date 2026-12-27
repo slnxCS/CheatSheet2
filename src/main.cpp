@@ -7,7 +7,6 @@
 #include "config/pins.h"
 #include "drivers/display.h"
 #include "drivers/input.h"
-#include "drivers/camera_driver.h"
 #include "ui/ui_manager.h"
 #include "ui/screens/home_screen.h"
 #include "apps/app_registry.h"
@@ -19,6 +18,7 @@
 #include "apps/builtin/game_2048.h"
 #include "apps/builtin/tetris_game.h"
 #include "apps/builtin/flappy_game.h"
+#include "apps/builtin/breakout_game.h"
 #include "apps/builtin/ai_answer_app.h"
 #include "apps/builtin/power_off_app.h"
 #include "services/lang_service.h"
@@ -29,8 +29,6 @@
 #include "services/ai_link.h"
 #include "ui/app_host.h"
 #include "ui/theme.h"
-#include "SD_MMC.h"
-#include "LittleFS.h"
 
 static bool in_app = false;
 static int current_app_idx = -1;
@@ -70,7 +68,7 @@ static void enter_deep_sleep() {
     display_sleep();             // погасить ST7789 в чёрный (DISPOFF+SLPIN)
     delay(5);                    // дать командам дисплея уйти по SPI
     if (wifi_service_running()) wifi_service_stop();
-    if (camera_is_ready()) camera_deinit();
+    camera_shutdown();
     Serial.println("Sleep: deep sleep, wake on OK (GPIO 21)");
     Serial.flush();
     // OK активен-низким уровнем. Pull-up задаём через RTC-API (driver/rtc_io.h) —
@@ -134,13 +132,6 @@ static void show_boot_reset_diagnostic() {
     boot_diag_label = lbl;
     lv_timer_t* tm = lv_timer_create(boot_diag_hide, 5000, NULL);
     lv_timer_set_repeat_count(tm, 1);
-}
-
-static void init_fs() {
-    storage_set_constrain(LittleFS.begin(true) ? 0 : -1);
-
-    SD_MMC.setPins(39,38,40);
-    storage_set_constrain(SD_MMC.begin("/sdcard", true) ? 1 : 0);
 }
 
 static void host_open(int idx) {
@@ -309,6 +300,7 @@ void setup() {
     app_registry_add("2048", LV_SYMBOL_PLAY, game_2048_open, game_2048_close, game_2048_button);
     app_registry_add("Tetris", LV_SYMBOL_PLAY, tetris_game_open, tetris_game_close, tetris_game_button);
     app_registry_add("Flappy", LV_SYMBOL_PLAY, flappy_game_open, flappy_game_close, flappy_game_button);
+    app_registry_add("Breakout", LV_SYMBOL_PLAY, breakout_game_open, breakout_game_close, breakout_game_button);
     ai_app_idx = app_registry_add(lang_str_app_ai(), LV_SYMBOL_EDIT,
                                   ai_answer_app_open, ai_answer_app_close,
                                   ai_answer_app_button);
@@ -332,7 +324,7 @@ void setup() {
 
     Serial.println("[6/6] Boot complete!");
 
-    init_fs();
+    storage_mount_filesystems();
     time_service_boot_restore();   // /clock → время переживает ребут
 
     // WiFi SoftAP («CSCAM») + HTTP-мост «устройство → телефон → ИИ».
@@ -371,5 +363,5 @@ void loop() {
     ui_manager_update();
     lv_timer_handler();
     camera_app_warm_poll();   // погасить «тёплую» камеру после 60 с простоя
-    delay(2);
+    delay(1);
 }

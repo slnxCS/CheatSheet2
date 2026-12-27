@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -16,19 +17,20 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.provider.MediaStore
 import android.text.InputType
-import android.util.TypedValue
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.ArrayAdapter
 import android.widget.ListView
 import android.widget.TextView
 import org.json.JSONArray
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -52,6 +54,8 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
 
     private lateinit var tvStatus: TextView
+    private lateinit var tvLink: TextView
+    private lateinit var tvRelay: TextView
     private lateinit var tvLog: TextView
     private lateinit var etInput: EditText
     private lateinit var btnSend: Button
@@ -67,12 +71,17 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         buildUi()
         attachBus()
+        startForegroundService(Intent(this, BridgeService::class.java))
         maybePromptWifi()
         maybeAskBattery()
-        startForegroundService(Intent(this, BridgeService::class.java))
         // Если прошлый старт сервиса не смог показать системный диалог
         // подключения (приложение было в фоне) — повторяем, пока мы на виду.
         BridgeService.instance?.ensureConnected()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateRelayLabel()
     }
 
     override fun onDestroy() {
@@ -89,12 +98,28 @@ class MainActivity : Activity() {
     private fun attachBus() {
         BridgeBus.onLog = { line -> mainHandler.post { appendLog(line) } }
         BridgeBus.onStatus = { s -> mainHandler.post { tvStatus.text = s } }
-        BridgeBus.onLink = { linked -> mainHandler.post { btnQuick.isEnabled = linked } }
+        BridgeBus.onLink = { linked -> mainHandler.post { showLink(linked) } }
         BridgeBus.onSendDone = { mainHandler.post { btnSend.isEnabled = true } }
         BridgeBus.onAskDone = { mainHandler.post { btnQuick.isEnabled = BridgeBus.linked } }
         BridgeBus.replay().forEach { appendLog(it) }
         if (BridgeBus.lastStatus.isNotEmpty()) tvStatus.text = BridgeBus.lastStatus
-        btnQuick.isEnabled = BridgeBus.linked
+        showLink(BridgeBus.linked)
+    }
+
+    private fun showLink(linked: Boolean) {
+        btnQuick.isEnabled = linked
+        tvLink.text = if (linked) "●  ESP32 подключена" else "○  ESP32 недоступна"
+        tvLink.setTextColor(if (linked) CamTheme.accent else CamTheme.warning)
+    }
+
+    private fun updateRelayLabel() {
+        val enabled = prefs.getBoolean("ai_relay", AiRelay.installed(this))
+        tvRelay.text = when {
+            !enabled -> "ИИ через CamLink"
+            AiRelay.installed(this) -> "ИИ через CamLink AI"
+            else -> "Нужен второй APK CamLink AI"
+        }
+        tvRelay.setTextColor(if (enabled && !AiRelay.installed(this)) CamTheme.warning else CamTheme.muted)
     }
 
     private fun appendLog(msg: String) {
@@ -118,110 +143,139 @@ class MainActivity : Activity() {
     // иначе с выключенным экраном связь с устройством будет обрываться.
     private fun maybeAskBattery() {
         if (prefs.getBoolean("battAsked", false)) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val pm = getSystemService(PowerManager::class.java)
         if (pm.isIgnoringBatteryOptimizations(packageName)) return
         prefs.edit().putBoolean("battAsked", true).apply()
-        log("! Разрешите CamLink работать без ограничений батареи —")
-        log("  иначе Android усыпит связь в фоне (экран погас)")
+        openBatteryAccess()
+    }
+
+    private fun openBatteryAccess() {
+        val pm = getSystemService(PowerManager::class.java)
+        val intent = if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        } else {
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+        }
         try {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                Uri.parse("package:$packageName")))
-        } catch (e: Exception) {
-            log("  не удалось: ${e.message} — вручную: Настройки → Батарея → Исключения")
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            log("Откройте настройки батареи Android и разрешите фоновую работу CamLink.")
+        }
+    }
+
+    private fun openNotificationAccess() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 300)
+        } else {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
         }
     }
 
     // ---------- Интерфейс (программный, без XML) ----------
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(),
-            resources.displayMetrics).toInt()
-
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(CamTheme.page)
+            setPadding(dp(20), dp(14), dp(20), dp(12))
         }
+        val bar = LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "CamLink"
+                heading(30f)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(action("Файлы") {
+                startActivity(Intent(this@MainActivity, FileActivity::class.java))
+            })
+            addView(action("⚙") { openSettings() }.apply { contentDescription = "Настройки" },
+                LinearLayout.LayoutParams(dp(48), -2).apply { marginStart = dp(6) })
+        }
+        root.addView(bar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
-        root.addView(TextView(this).apply {
-            text = "🔗 CamLink — мост к ИИ"
-            textSize = 18f
-            setPadding(0, 0, 0, dp(2))
-        })
-
+        val connection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = surface(CamTheme.panel, 22, CamTheme.line)
+            setPadding(dp(16), dp(10), dp(12), dp(14))
+        }
+        val linkRow = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+        tvLink = TextView(this).apply { heading(17f) }
+        linkRow.addView(tvLink, LinearLayout.LayoutParams(0, -2, 1f))
+        linkRow.addView(action("↻") { BridgeService.reconnect() }.apply {
+            contentDescription = "Переподключить ESP32"
+        }, LinearLayout.LayoutParams(dp(48), -2))
+        connection.addView(linkRow)
+        tvRelay = TextView(this).apply { textSize = 13f }
+        connection.addView(tvRelay)
         tvStatus = TextView(this).apply {
             text = "Подключение к CSCAM…"
-            textSize = 13f
-            setTextColor(0xFF8FA3BF.toInt())
-            setPadding(0, 0, 0, dp(6))
+            textSize = 14f
+            setTextColor(CamTheme.text)
+            setPadding(0, dp(5), 0, 0)
         }
-        root.addView(tvStatus)
+        connection.addView(tvStatus)
+        root.addView(connection, LinearLayout.LayoutParams(-1, -2))
 
-        // Клавиатура телефона → вопрос на устройство → ответ ИИ обратно
-        val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnAttach = Button(this).apply {
-            text = "📎"
-            setOnClickListener { attachMenu() }
+        val journal = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = surface(CamTheme.panel, 20, CamTheme.line)
+            setPadding(dp(15), dp(12), dp(15), dp(12))
         }
-        inputRow.addView(btnAttach, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        etInput = EditText(this).apply {
-            hint = "Вопрос для ИИ…"
-            maxLines = 3
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        }
-        inputRow.addView(etInput, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        btnSend = Button(this).apply {
-            text = "→"
-            setOnClickListener { send() }
-        }
-        inputRow.addView(btnSend, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        root.addView(inputRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnQuick = Button(this).apply {
-            text = "📷 Спросить о фото"
-            textSize = 13f
-            isEnabled = false
-            setOnClickListener { quickAsk() }
-        }
-        actionRow.addView(btnQuick, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        actionRow.addView(Button(this).apply {
-            text = "⚙"
-            setOnClickListener { openSettings() }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        actionRow.addView(Button(this).apply {
-            text = "📁"
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, FileActivity::class.java))
-            }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        actionRow.addView(Button(this).apply {
-            text = "↻"
-            setOnClickListener { BridgeService.reconnect() }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        root.addView(actionRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
+        journal.addView(TextView(this).apply {
+            text = "Журнал"
+            heading(15f)
+            setPadding(0, 0, 0, dp(7))
+        })
+        val scroll = ScrollView(this).apply { isFillViewport = true }
         tvLog = TextView(this).apply {
-            textSize = 13f
+            textSize = 12f
+            setTextColor(CamTheme.muted)
             typeface = android.graphics.Typeface.MONOSPACE
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setTextIsSelectable(true)
         }
         scroll.addView(tvLog)
-        root.addView(scroll)
+        journal.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(journal, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            topMargin = dp(12)
+            bottomMargin = dp(12)
+        })
 
+        val composer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = surface(CamTheme.panel, 22, CamTheme.line)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        etInput = EditText(this).apply {
+            hint = "Вопрос для ИИ"
+            maxLines = 3
+            minHeight = dp(52)
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setTextColor(CamTheme.text)
+            setHintTextColor(CamTheme.muted)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = surface(CamTheme.page, 14)
+        }
+        composer.addView(etInput, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        val controls = LinearLayout(this)
+        controls.addView(action("＋") { attachMenu() }.apply {
+            contentDescription = "Прикрепить фото"
+        }, LinearLayout.LayoutParams(dp(48), -2))
+        btnQuick = action("Спросить о фото") { quickAsk() }
+        controls.addView(btnQuick, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            marginStart = dp(6)
+            marginEnd = dp(6)
+        })
+        btnSend = action("Отправить", primary = true) { send() }
+        controls.addView(btnSend)
+        composer.addView(controls)
+        root.addView(composer)
         setContentView(root)
+        updateRelayLabel()
     }
 
     private fun log(msg: String) = BridgeBus.log(msg)
@@ -342,15 +396,28 @@ class MainActivity : Activity() {
         }
         layout.addView(modelEdit)
 
+        val relaySwitch = Switch(this).apply {
+            text = "Отправлять запросы через CamLink AI"
+            setTextColor(CamTheme.text)
+            isChecked = prefs.getBoolean("ai_relay", AiRelay.installed(this@MainActivity))
+            setPadding(0, dp(12), 0, dp(8))
+        }
+        layout.addView(relaySwitch)
         layout.addView(TextView(this).apply {
-            text = "Прокси для ИИ (порт Happ при активном VPN)"
+            text = "В Amnezia: CamLink — в обход, CamLink AI — через VPN."
+            setTextColor(CamTheme.muted)
+        })
+        layout.addView(TextView(this).apply {
+            text = "Прокси для прямого режима"
             setPadding(0, dp(12), 0, 0)
         })
         val proxyEdit = EditText(this).apply {
-            hint = "127.0.0.1:10809 или socks5://127.0.0.1:10808 — пусто = напрямую"
+            hint = "HTTP или SOCKS5, необязательно"
             setText(prefs.getString("ai_proxy", ""))
         }
         layout.addView(proxyEdit)
+        proxyEdit.isEnabled = !relaySwitch.isChecked
+        relaySwitch.setOnCheckedChangeListener { _, checked -> proxyEdit.isEnabled = !checked }
 
         layout.addView(TextView(this).apply {
             text = "Промпт (для фото)"
@@ -379,6 +446,16 @@ class MainActivity : Activity() {
         }
         layout.addView(passEdit)
 
+        val bootSwitch = Switch(this).apply {
+            text = "Запускать мост после перезагрузки телефона"
+            isChecked = prefs.getBoolean("bridge_boot", true)
+            setPadding(0, dp(12), 0, dp(8))
+        }
+        layout.addView(bootSwitch)
+        layout.addView(action("Фоновая работа CamLink") { openBatteryAccess() })
+        layout.addView(action("Уведомление моста") { openNotificationAccess() },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+
         val scroll = ScrollView(this).apply { addView(layout) }
 
         AlertDialog.Builder(this)
@@ -394,10 +471,13 @@ class MainActivity : Activity() {
                     .putString("key", keyEdit.text.toString().trim())
                     .putString("model", modelEdit.text.toString().trim())
                     .putString("ai_proxy", proxyEdit.text.toString().trim())
+                    .putBoolean("ai_relay", relaySwitch.isChecked)
+                    .putBoolean("bridge_boot", bootSwitch.isChecked)
                     .putString("prompt", promptEdit.text.toString().trim())
                     .putString("ssid", ssidEdit.text.toString().trim())
                     .putString("pass", passEdit.text.toString().trim())
                     .apply()
+                updateRelayLabel()
                 log("Настройки сохранены")
             }
             .setNegativeButton("Отмена", null)
@@ -420,10 +500,6 @@ class FileActivity : Activity() {
     private var entries: List<FsEntry> = emptyList()
     private var selected = -1
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(),
-            resources.displayMetrics).toInt()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
@@ -438,60 +514,53 @@ class FileActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundColor(CamTheme.page)
+            setPadding(dp(20), dp(14), dp(20), dp(12))
         }
+        root.addView(TextView(this).apply {
+            text = "Файлы ESP32"
+            heading(27f)
+            setPadding(0, 0, 0, dp(12))
+        })
 
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         tvPath = TextView(this).apply {
-            textSize = 15f
+            heading(16f)
             gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, 0, 0)
         }
         head.addView(tvPath, LinearLayout.LayoutParams(0,
             LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(Button(this).apply {
-            text = "↻"
-            setOnClickListener { load() }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT, 0f))
-        root.addView(head, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        head.background = surface(CamTheme.panel, 16, CamTheme.line)
+        head.gravity = android.view.Gravity.CENTER_VERTICAL
+        head.addView(action("↻") { load() }.apply { contentDescription = "Обновить файлы" },
+            LinearLayout.LayoutParams(dp(48), -2).apply { setMargins(0, dp(4), dp(4), dp(4)) })
+        root.addView(head, LinearLayout.LayoutParams(-1, -2))
 
-        list = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_SINGLE }
-        root.addView(list, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        list = ListView(this).apply {
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            background = surface(CamTheme.panel, 18, CamTheme.line)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            divider = android.graphics.drawable.ColorDrawable(CamTheme.line)
+            dividerHeight = dp(1)
+        }
+        root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            topMargin = dp(10)
+            bottomMargin = dp(10)
+        })
 
-        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row1.addView(Button(this).apply {
-            text = "↑ Наверх"
-            textSize = 12f
-            setOnClickListener { goUp() }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row1.addView(Button(this).apply {
-            text = "⬆ На ESP"
-            textSize = 12f
-            setOnClickListener { pickUpload() }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(row1, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(Button(this).apply {
-            text = "⬇ Скачать"
-            textSize = 12f
-            setOnClickListener { downloadSelected() }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row2.addView(Button(this).apply {
-            text = "🗑 Удалить"
-            textSize = 12f
-            setOnClickListener { deleteSelected() }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(row2, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        fun row(left: Button, right: Button) = LinearLayout(this).apply {
+            addView(left, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) })
+            addView(right, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(4) })
+        }
+        root.addView(row(action("Наверх") { goUp() }, action("Загрузить", primary = true) { pickUpload() }),
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        root.addView(row(action("Скачать") { downloadSelected() }, action("Удалить") { deleteSelected() }))
 
         tvStatus = TextView(this).apply {
             textSize = 13f
-            setTextColor(0xFF8FA3BF.toInt())
-            setPadding(0, dp(6), 0, 0)
+            setTextColor(CamTheme.muted)
+            setPadding(0, dp(8), 0, 0)
         }
         root.addView(tvStatus)
 
@@ -542,7 +611,7 @@ class FileActivity : Activity() {
             try {
                 val (code, data) = espRequest("/api/fs?path=" +
                     URLEncoder.encode(path, "UTF-8"))
-                if (code != 200) throw IOException("HTTP $code")
+                if (code != 200) throw fileError(code, data)
                 val arr = JSONArray(String(data, Charsets.UTF_8))
                 val items = ArrayList<FsEntry>(arr.length())
                 for (i in 0 until arr.length()) {
@@ -550,15 +619,36 @@ class FileActivity : Activity() {
                     items.add(FsEntry(o.getString("n"),
                         o.optInt("d") == 1, o.optLong("s")))
                 }
-                entries = items.sortedWith(
-                    compareBy({ !it.dir }, { it.name.lowercase() }))
-                selected = -1
-                render()
-                status("Элементов: ${entries.size}")
+                val sorted = items.sortedWith(compareBy({ !it.dir }, { it.name.lowercase() }))
+                runOnUiThread {
+                    if (cwd != path) return@runOnUiThread
+                    entries = sorted
+                    selected = -1
+                    render()
+                    tvStatus.text = if (sorted.isEmpty()) "Папка пуста" else "Элементов: ${sorted.size}"
+                }
             } catch (e: Exception) {
-                status("Ошибка: ${e.message}")
+                runOnUiThread {
+                    if (cwd != path) return@runOnUiThread
+                    tvStatus.text = e.message ?: "Не удалось открыть папку"
+                    entries = emptyList()
+                    selected = -1
+                    render()
+                }
             }
         }
+    }
+
+    private fun fileError(code: Int, data: ByteArray): IOException {
+        val body = String(data, Charsets.UTF_8).take(200)
+        val detail = runCatching { org.json.JSONObject(body).optString("err") }.getOrDefault(body)
+        val message = when {
+            code == 404 -> "Файл или папка не найдены. Обновите список."
+            detail == "write failed" -> "ESP32 не смогла записать файл"
+            detail.isNotBlank() -> "$detail (HTTP $code)"
+            else -> "HTTP $code"
+        }
+        return IOException(message)
     }
 
     private fun goUp() {
@@ -595,16 +685,24 @@ class FileActivity : Activity() {
         if (requestCode != 200 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         val name = displayName(uri)
+        val target = full(name)
         exec.execute {
             try {
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IOException("не удалось прочитать файл")
+                    ?: throw IOException("Не удалось прочитать файл")
+                val boundary = "camlink-${UUID.randomUUID()}"
+                val start = ("--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\n" +
+                    "Content-Type: application/octet-stream\r\n\r\n").toByteArray()
+                val end = "\r\n--$boundary--\r\n".toByteArray()
                 status("Загрузка $name (${bytes.size / 1024} КБ)…")
-                val (code, _) = espRequest("/api/file?path=" +
-                    URLEncoder.encode(full(name), "UTF-8"), "POST", null, bytes)
-                if (code != 200) throw IOException("HTTP $code")
+                val (code, response) = espRequest("/api/file?path=" +
+                    URLEncoder.encode(target, "UTF-8"), "POST",
+                    mapOf("Content-Type" to "multipart/form-data; boundary=$boundary"),
+                    start + bytes + end)
+                if (code != 200) throw fileError(code, response)
                 status("Загружено: $name")
-                load()
+                runOnUiThread { load() }
             } catch (e: Exception) {
                 status("Ошибка: ${e.message}")
             }
@@ -617,12 +715,13 @@ class FileActivity : Activity() {
         val e = entries.getOrNull(selected)
         if (e == null) { status("Выберите файл (нажмите на строку)"); return }
         if (e.dir) { status("Это папка — войдите в неё"); return }
+        val target = full(e.name)
         exec.execute {
             try {
                 status("Скачиваю ${e.name}…")
                 val (code, data) = espRequest("/api/file?path=" +
-                    URLEncoder.encode(full(e.name), "UTF-8"))
-                if (code != 200 || data.isEmpty()) throw IOException("HTTP $code")
+                    URLEncoder.encode(target, "UTF-8"))
+                if (code != 200) throw fileError(code, data)
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, e.name)
                     put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
@@ -654,11 +753,11 @@ class FileActivity : Activity() {
                 exec.execute {
                     try {
                         status("Удаляю ${e.name}…")
-                        val (code, _) = espRequest("/api/file?path=" +
+                        val (code, data) = espRequest("/api/file?path=" +
                             URLEncoder.encode(target, "UTF-8"), "DELETE")
-                        if (code != 200) throw IOException("HTTP $code")
+                        if (code != 200) throw fileError(code, data)
                         status("Удалено: ${e.name}")
-                        load()
+                        runOnUiThread { load() }
                     } catch (ex: Exception) {
                         status("Ошибка: ${ex.message}")
                     }

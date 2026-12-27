@@ -39,7 +39,7 @@
 #define PIN_CAM_D6      17
 #define PIN_CAM_D7      16
 
-// --- SD-карта (распаяна на плате, НЕЛЬЗЯ использовать) ---
-// GPIO 38 = SD_CS
-// GPIO 39 = SD_CLK
-// GPIO 40 = SD_MOSI
+// --- microSD (SDMMC, 1 бит) ---
+#define PIN_SD_CLK     39
+#define PIN_SD_CMD     38
+#define PIN_SD_D0      40

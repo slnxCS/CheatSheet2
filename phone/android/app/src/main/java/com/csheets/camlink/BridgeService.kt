@@ -14,39 +14,41 @@ package com.csheets.camlink
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
+import com.csheets.camlink.transport.postAi
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.net.Proxy
-import java.net.SocketException
-import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
-import java.net.UnknownHostException
+import java.nio.ByteBuffer
 import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 const val ANSWER_MAX = 3800           // буфер ответа на устройстве — 4096
 const val DEFAULT_PROMPT =
@@ -58,64 +60,119 @@ private const val ESP_IP = "192.168.4.1"
 
 // Handle сети ESP — принадлежит сервису (живёт, пока живёт сервис)
 @Volatile private var espNetwork: Network? = null
+@Volatile private var espAndroidRoute: Network? = null
 
 // Момент последнего УСПЕШНОГО запроса — «линк работал» (для шторм-капа EPERM)
 @Volatile private var lastReqOkAt = 0L
 
 // espRequest сбрасывает сюда при смерти линка (invalidateEsp сервиса)
-private var espDeadHandler: ((String) -> Unit)? = null
+private var espDeadHandler: ((Network, IOException) -> Unit)? = null
 
 // Фото, прикреплённое в Activity (📎), — для doSend читает сервис
 @Volatile var pendingPhoto: ByteArray? = null
 
-// HTTP к устройству: сокет принудительно привязан к сети ESP, иначе трафик
-// уйдёт в мобильный интернет и 192.168.4.1 будет недоступен.
+private class EspRouteException(cause: IOException) :
+    IOException("маршрут Android к $ESP_IP недоступен: ${cause.message}", cause)
+
+private fun IOException.isEspBindingError(): Boolean =
+    generateSequence<Throwable>(this) { it.cause }.mapNotNull { it.message }.any {
+        it.contains("Binding socket") || it.contains("EPERM") || it.contains("EACCES")
+    }
+
+private fun readEspResponse(conn: HttpURLConnection): Pair<Int, ByteArray> {
+    val code = conn.responseCode
+    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    return code to (stream?.use { it.readBytes() } ?: ByteArray(0))
+}
+
+private fun verifyEspAndroidRoute(net: Network) {
+    val conn = URL("http://$ESP_IP/api/state").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    try {
+        conn.connectTimeout = 3_000
+        conn.readTimeout = 3_000
+        conn.instanceFollowRedirects = false
+        val (code, data) = readEspResponse(conn)
+        val state = if (code == 200) runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull()
+            else null
+        if (state == null || !state.has("state") || !state.has("id") || !state.has("seq")) {
+            throw IOException("устройство не ответило на /api/state (HTTP $code)")
+        }
+        if (espNetwork != net) throw IOException("Wi-Fi устройства изменился")
+    } finally {
+        conn.disconnect()
+    }
+}
+
 fun espRequest(path: String, method: String = "GET",
                headers: Map<String, String>? = null,
                body: ByteArray? = null): Pair<Int, ByteArray> {
     val net = espNetwork ?: throw IOException("нет связи с устройством")
     val url = URL("http://$ESP_IP$path")
-    try {
-        // Network.openConnection — трафик идёт только по сети ESP
-        val conn = net.openConnection(url) as HttpURLConnection
-        conn.apply {
-            connectTimeout = 5_000
-            readTimeout = if (path.startsWith("/api/photo") || path.startsWith("/api/file"))
+
+    fun connect(useAndroidRoute: Boolean): HttpURLConnection {
+        val conn = (if (useAndroidRoute) url.openConnection(Proxy.NO_PROXY)
+                    else net.openConnection(url, Proxy.NO_PROXY)) as HttpURLConnection
+        try {
+            conn.connectTimeout = 5_000
+            conn.readTimeout = if (path.startsWith("/api/photo") || path.startsWith("/api/file"))
                 30_000 else 8_000
-            requestMethod = method
-            headers?.forEach { (k, v) -> setRequestProperty(k, v) }
-            // Часы устройства: NTP у ESP нет (он не в интернете) —
-            // присылаем своё время и свою часовую зону на каждом запросе
-            setRequestProperty("X-Time", (System.currentTimeMillis() / 1000).toString())
-            setRequestProperty("X-Tz",
-                (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000).toString())
-            if (body != null) {
-                doOutput = true
-                outputStream.use { it.write(body) }
+            conn.instanceFollowRedirects = false
+            conn.requestMethod = method
+            headers?.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            val now = System.currentTimeMillis()
+            conn.setRequestProperty("X-Time", (now / 1000).toString())
+            conn.setRequestProperty("X-Tz", (TimeZone.getDefault().getOffset(now) / 1000).toString())
+            conn.doOutput = body != null
+            if (body != null) conn.setFixedLengthStreamingMode(body.size)
+            conn.connect()
+            return conn
+        } catch (e: IOException) {
+            conn.disconnect()
+            throw e
+        }
+    }
+
+    try {
+        val conn = if (espAndroidRoute == net) {
+            try {
+                connect(useAndroidRoute = true)
+            } catch (e: IOException) {
+                throw EspRouteException(e)
+            }
+        } else {
+            try {
+                connect(useAndroidRoute = false)
+            } catch (binding: IOException) {
+                if (!binding.isEspBindingError() || espNetwork != net) throw binding
+
+                // Android may reject an explicit Wi-Fi bind while still routing
+                // this destination correctly via the VPN's IP exclusion.
+                try {
+                    verifyEspAndroidRoute(net)
+                    connect(useAndroidRoute = true).also {
+                        espAndroidRoute = net
+                        BridgeBus.log("✔ ESP32 доступна по маршруту Android к $ESP_IP")
+                    }
+                } catch (e: IOException) {
+                    throw EspRouteException(e).apply { addSuppressed(binding) }
+                }
             }
         }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val data = stream?.use { inp ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val n = inp.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
-            }
-            out.toByteArray()
-        } ?: ByteArray(0)
-        conn.disconnect()
-        lastReqOkAt = System.currentTimeMillis()
-        return code to data
+
+        try {
+            // Route selection is complete before writing any request body.
+            if (body != null) conn.outputStream.use { it.write(body) }
+            val response = readEspResponse(conn)
+            lastReqOkAt = System.currentTimeMillis()
+            return response
+        } finally {
+            conn.disconnect()
+        }
     } catch (e: IOException) {
-        val m = e.message.orEmpty()
-        if (m.contains("Binding socket") || m.contains("EPERM") ||
-            m.contains("ENONET") || m.contains("unreachable")) {
-            espDeadHandler?.invoke(e.message ?: "сеть недействительна")
-            throw IOException("сеть устройства пропала — переподключаюсь…")
-        }
+        // A failed request is also a connectivity signal. Android can keep the
+        // NetworkCallback alive while the ESP AP has disappeared, so relying
+        // only on onLost/ENONET leaves the service polling a dead route forever.
+        espDeadHandler?.invoke(net, e)
         throw e
     }
 }
@@ -178,54 +235,36 @@ class BridgeService : Service() {
 
         fun reconnect() {
             val s = instance ?: return
-            s.mainHandler.post { s.reconnectEsp() }
+            s.mainHandler.post {
+                s.resetReconnect()
+                s.reconnectEsp()
+            }
         }
     }
 
     private lateinit var cm: ConnectivityManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val exec = Executors.newSingleThreadExecutor()
+    private val exec = Executors.newSingleThreadScheduledExecutor()
     private val prefs by lazy { getSharedPreferences("camlink", Context.MODE_PRIVATE) }
 
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastSendSeen = 0L        // последний seen send с устройства
-    private var reconnectPending = false  // запланировано авто-переподключение
-    private var retriedSilent = false     // уже дали шанс тихому автовосстановлению
-    private var bindFails = 0             // окно счётчика EPERM (шторм = ребуты ESP)
-    private var bindFailsWin = 0L
-    private var pollTicks = 0             // тиков опроса — для пульса в логе
-    private var lastPollErrAt = 0L         // последняя ошибка опроса (троттлинг)
-    @Volatile private var lastAvailableAt = 0L       // время onAvailable, мс
-    @Volatile private var lostSeenSinceAvail = false // был ли onLost после него
-    @Volatile private var connectFailed = false      // запрос не дал сети (диалог не подтверждён)
+    private var connectFailed = false
+    private var reconnectDelay = 2_000L
+    private var reconnectPending = false
+    private val reconnectTask = Runnable {
+        reconnectPending = false
+        if (espNetwork == null) reconnectEsp()
+    }
+
+    private var lastPollErrAt = 0L
+    private var retryKey: String? = null
+    private var retryAt = 0L
+    private var retryDelay = 10_000L
 
     private lateinit var wifiLock: WifiManager.WifiLock
     private lateinit var wakeLock: PowerManager.WakeLock
 
-    // Устройство может само попросить отправить фото (кнопка «Отправить»
-    // в чате «ИИ») — опрашиваем /api/state и подхватываем.
-    private val pollRunnable = object : Runnable {
-        override fun run() {
-            if (espNetwork != null) {
-                exec.execute { pollSend() }
-            }
-            pollTicks++
-            // Пульс каждые ~2.5 мин — ключ к диагностике фона: во время
-            // теста с выключенным экраном смотрим, есть ли эти строки.
-            // НЕТ строк => процесс «спит»/убит (Doze/оптимизация батареи),
-            // ЕСТЬ строки => жив, и проблема в сети к устройству.
-            if (pollTicks % 75 == 0) {
-                BridgeBus.log(
-                    if (espNetwork != null)
-                        "фон: мост жив, опрос идёт (${pollTicks * 2 / 60} мин)"
-                    else
-                        "фон: мост жив, но сети к устройству нет (${pollTicks * 2 / 60} мин)"
-                )
-            }
-            mainHandler.postDelayed(this, 2000)
-        }
-    }
-
+    @Suppress("DEPRECATION")
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -235,16 +274,26 @@ class BridgeService : Service() {
         // Радио и CPU не засыпают с выключенным экраном — иначе
         // система урежет Wi-Fi и оборвёт опрос/сокеты в фоне.
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "camlink:wifi")
-        wifiLock.acquire()
+        // Since Android 14 HIGH_PERF behaves as a screen-on LOW_LATENCY lock.
+        // The active network request and Doze exemption handle background use.
+        if (Build.VERSION.SDK_INT < 34) {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "camlink:wifi")
+            wifiLock.acquire()
+        }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "camlink:bridge")
         wakeLock.acquire()
 
-        espDeadHandler = { invalidateEsp(it) }
+        espDeadHandler = { network, error -> invalidateEsp(network, error) }
         connectEsp()
-        mainHandler.postDelayed(pollRunnable, 2000)
+        exec.scheduleWithFixedDelay({
+            if (espNetwork != null) pollSend()
+        }, 0, 2, TimeUnit.SECONDS)
+        prefs.edit().putBoolean("bridge_active", true).apply()
         BridgeBus.log("Мост запущен в фоне (уведомление «CamLink»)")
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            BridgeBus.log("Для работы в режиме сна разрешите CamLink фоновый доступ к батарее.")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -259,18 +308,19 @@ class BridgeService : Service() {
     // Вызывает Activity при открытии: если прошлая попытка подключения
     // не удалась (диалог не показывался в фоне) — повторяем при ней.
     fun ensureConnected() {
-        if (connectFailed) {
-            BridgeBus.log("↻ Повтор подключения…")
+        if (connectFailed && espNetwork == null) {
+            resetReconnect()
             reconnectEsp()
         }
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(pollRunnable)
-        netCallback?.let { cm.unregisterNetworkCallback(it) }
-        netCallback = null
+        resetReconnect()
+        releaseNetworkRequest()
+        espNetwork = null
+        espAndroidRoute = null
         espDeadHandler = null
-        if (wifiLock.isHeld) wifiLock.release()
+        if (::wifiLock.isInitialized && wifiLock.isHeld) wifiLock.release()
         if (wakeLock.isHeld) wakeLock.release()
         instance = null
         exec.shutdownNow()
@@ -286,7 +336,10 @@ class BridgeService : Service() {
         val notification = Notification.Builder(this, "bridge")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("CamLink — мост активен")
-            .setContentText("Связь с устройством и ИИ работают в фоне")
+            .setContentText("Опрос ESP32 в фоне")
+            .setContentIntent(PendingIntent.getActivity(this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
             .setOngoing(true)
             .build()
         startForeground(1, notification,
@@ -295,172 +348,115 @@ class BridgeService : Service() {
 
     // ---------- Подключение к SoftAP устройства ----------
 
-    @Suppress("DEPRECATION")
     private fun connectEsp() {
         if (netCallback != null) return
         connectFailed = false
 
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (!wifi.isWifiEnabled)
-            BridgeBus.log("! WiFi выключен — подключение к устройству невозможно")
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        if (!wifi.isWifiEnabled) {
+            connectFailed = true
+            BridgeBus.status("Жду включения Wi-Fi")
+            scheduleAutoReconnect()
+            return
+        }
 
         val ssid = prefs.getString("ssid", "CSCAM")!!
         val pass = prefs.getString("pass", "cscam1234")!!
-        BridgeBus.log("Запрос подключения к «$ssid» (системный диалог — «Подключиться»)…")
-        if (vpnActive()) {
-            BridgeBus.log("! Активен VPN — он может запрещать привязку сокета к устройству (EPERM)")
-            if (prefs.getString("ai_proxy", "")!!.isBlank())
-                BridgeBus.log("  ИИ при VPN может блокироваться — укажите порт Happ в ⚙ «Прокси для ИИ»")
-        }
-
         val specifier = try {
-            WifiNetworkSpecifier.Builder()
-                .setSsid(ssid)
-                .setWpa2Passphrase(pass)
-                .build()
+            WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(pass).build()
         } catch (e: IllegalArgumentException) {
-            BridgeBus.status("Проверьте пароль в Настройках")
+            BridgeBus.status("Проверьте пароль в настройках CamLink")
             BridgeBus.log("Ошибка сети: ${e.message}")
             return
         }
 
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .setNetworkSpecifier(specifier)
             .build()
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (netCallback !== this) return
+                if (espNetwork != network) espAndroidRoute = null
                 espNetwork = network
-                lastAvailableAt = System.currentTimeMillis()
-                lostSeenSinceAvail = false
-                retriedSilent = false
                 connectFailed = false
-                BridgeBus.log("✔ Подключено к устройству ($ssid) [сеть $network]")
+                resetReconnect()
+                BridgeBus.log("✔ Подключено к устройству ($ssid)")
                 BridgeBus.status("Подключено — чат на устройстве")
                 BridgeBus.link(true)
             }
 
             override fun onLost(network: Network) {
-                lostSeenSinceAvail = true
-                val since = if (lastAvailableAt > 0)
-                    "${System.currentTimeMillis() - lastAvailableAt} мс после подключения"
-                else "вне подключения"
-                if (espNetwork == network) espNetwork = null
-                BridgeBus.log("✖ onLost [сеть $network] — $since")
-                BridgeBus.status("Нет связи — жду переподключения…")
-                BridgeBus.link(false)
-                scheduleAutoReconnect()
+                if (netCallback !== this || espNetwork != network) return
+                beginReconnect("Нет связи — переподключаюсь")
             }
 
             override fun onUnavailable() {
-                connectFailed = true
-                BridgeBus.status("Не удалось подключиться — нажмите ↻")
-                BridgeBus.log("✖ Диалог подключения не подтверждён")
+                if (netCallback !== this) return
+                // Android has released this request after the timeout or denial.
+                netCallback = null
+                beginReconnect("Жду Wi-Fi устройства или подтверждение Android")
             }
         }
         netCallback = cb
+        BridgeBus.status("Подключение к $ssid…")
         try {
-            // Без таймаута: запрос держится, пока живёт сервис
-            cm.requestNetwork(request, cb)
-        } catch (e: SecurityException) {
-            BridgeBus.status("Нет разрешения сети: ${e.message}")
-            BridgeBus.log("requestNetwork: ${e.message}")
+            cm.requestNetwork(request, cb, mainHandler, 30_000)
+        } catch (e: RuntimeException) {
             netCallback = null
-            return
+            BridgeBus.log("Запрос Wi-Fi: ${e.message}")
+            beginReconnect("Android пока не подключил Wi-Fi устройства")
         }
-        BridgeBus.status("Подключение к устройству…")
-        // Подсказка, если системный диалог подключения не подтвердили
-        mainHandler.postDelayed({
-            if (espNetwork == null && netCallback == cb) {
-                connectFailed = true
-                BridgeBus.status("Не подключено — нажмите ↻")
-                BridgeBus.log("! Системный диалог подключения не подтверждён")
-            }
-        }, 45_000)
+    }
+
+    private fun releaseNetworkRequest() {
+        val callback = netCallback ?: return
+        netCallback = null
+        try {
+            cm.unregisterNetworkCallback(callback)
+        } catch (_: IllegalArgumentException) {
+            // A timed-out request may already have been released by Android.
+        }
     }
 
     private fun reconnectEsp() {
-        netCallback?.let {
-            cm.unregisterNetworkCallback(it)
-            netCallback = null
-        }
+        releaseNetworkRequest()
         espNetwork = null
+        espAndroidRoute = null
+        BridgeBus.link(false)
         connectEsp()
     }
 
-    // Сеть выпала (перезагрузка устройства, уход с WiFi). Сначала даём
-    // системе 15 с пройти мимо тихо (запрос держится — сессию может
-    // восстановить без диалога), и только потом перевыполняем запрос
-    // (новый системный диалог). Один флаг — без шквала повторов.
+    private fun resetReconnect() {
+        mainHandler.removeCallbacks(reconnectTask)
+        reconnectPending = false
+        reconnectDelay = 2_000
+    }
+
     private fun scheduleAutoReconnect() {
-        mainHandler.post {
-            if (reconnectPending) return@post
-            reconnectPending = true
-            mainHandler.postDelayed({
-                reconnectPending = false
-                if (espNetwork != null) return@postDelayed
-                if (!retriedSilent) {
-                    retriedSilent = true
-                    BridgeBus.log("↻ жду автовосстановления сессии…")
-                    scheduleAutoReconnect()
-                } else {
-                    BridgeBus.log("↻ Авто-переподключение…")
-                    reconnectEsp()
-                }
-            }, 15_000)
-        }
+        if (reconnectPending) return
+        reconnectPending = true
+        mainHandler.postDelayed(reconnectTask, reconnectDelay)
+        reconnectDelay = (reconnectDelay * 2).coerceAtMost(60_000)
     }
 
-    // Сеть умерла между выбором и привязкой сокета
-    // («Binding socket to network N failed: EPERM/ENONET») — сбросить
-    // старую ссылку и дать цепочке восстановиться
-    private fun invalidateEsp(reason: String) {
-        mainHandler.post {
-            val since = if (lastAvailableAt > 0)
-                "onAvailable был ${System.currentTimeMillis() - lastAvailableAt} мс назад"
-            else "onAvailable не было"
-            val lost = if (lostSeenSinceAvail) "onLost: был" else "onLost: НЕ был"
-            BridgeBus.log("! Связь прервана: $reason")
-            BridgeBus.log("  └ $since; $lost")
-            espNetwork = null
-            BridgeBus.link(false)
-
-            // VPN — известная системная причина EPERM: запрещает привязку
-            // сокета к локальной сети. Переподключение тут не поможет —
-            // не крутим шторм.
-            if (vpnActive()) {
-                BridgeBus.log("! На телефоне активен VPN — он блокирует связь с устройством (EPERM).")
-                BridgeBus.log("  Отключите VPN или добавьте CamLink в его исключения/обход.")
-                BridgeBus.status("EPERM — мешает VPN (см. лог)")
-                return@post
-            }
-
-            // Шторм-кап: линк НЕ работал 2 минуты и 4 ошибки подряд —
-            // авто-переподключение не лечит причину, остановиться.
-            val now = System.currentTimeMillis()
-            if (now - lastReqOkAt < 60_000) bindFails = 0      // линк работал недавно = реальные обрывы
-            if (now - bindFailsWin > 120_000) { bindFailsWin = now; bindFails = 0 }
-            bindFails++
-            if (bindFails >= 4) {
-                BridgeBus.log("! Авто-переподключение остановлено ($bindFails подряд за 2 мин).")
-                BridgeBus.log("  Причина на стороне телефона/линка — переподключение не лечит.")
-                BridgeBus.log("  Нажмите ↻ после устранения причины.")
-                BridgeBus.status("Переподключение остановлено — нажмите ↻")
-                return@post
-            }
-            if (bindFails == 3)
-                BridgeBus.log("! Частые обрывы — если устройство не перезагружается, " +
-                    "проверьте питание: 5.0V под нагрузкой, ≥2A, " +
-                    "конденсатор 470–1000µF.")
-            BridgeBus.status("Переподключение к устройству…")
-            scheduleAutoReconnect()
-        }
+    private fun beginReconnect(status: String) {
+        espNetwork = null
+        espAndroidRoute = null
+        connectFailed = true
+        BridgeBus.link(false)
+        BridgeBus.status(status)
+        scheduleAutoReconnect()
     }
 
-    private fun vpnActive(): Boolean {
-        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        return caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    private fun invalidateEsp(network: Network, error: IOException) {
+        mainHandler.post {
+            if (espNetwork != network) return@post
+            BridgeBus.log("! Связь прервана: ${error.message}")
+            beginReconnect("Нет маршрута к ESP32 — переподключаюсь")
+        }
     }
 
     // ---------- Отправка (вызывается из Activity через companion) ----------
@@ -473,28 +469,26 @@ class BridgeService : Service() {
             BridgeBus.log("вопрос: ${text.length} симв → устройство")
         }
         try {
-            // 1) вопрос мгновенно в чат устройства (пузырь «…»)
             if (text.isNotEmpty()) {
-                try {
-                    val (code, _) = espRequest("/api/question", "POST",
-                        mapOf("X-Question" to headers["X-Question"]!!), ByteArray(0))
-                    if (code != 200) BridgeBus.log("устройство: вопрос не принят (HTTP $code)")
-                } catch (e: Exception) {
-                    BridgeBus.log("вопрос не доставлен: ${e.message}")
-                }
+                val (code, _) = espRequest("/api/question", "POST",
+                    mapOf("X-Question" to headers["X-Question"]!!), ByteArray(0))
+                if (code != 200) throw IOException("Устройство не приняло вопрос (HTTP $code)")
+            } else {
+                val (code, _) = espRequest("/api/state")
+                if (code != 200) throw IOException("Устройство недоступно (HTTP $code)")
             }
 
             // 2) ИИ через мобильный интернет, 3) ответ обратно
             BridgeBus.status("ИИ думает…")
             val answer = callAi(photo, text).trim()
             BridgeBus.log("ответ ИИ: ${answer.length} симв")
-            pendingPhoto = null
-
             val (code, _) = espRequest("/api/answer", "POST",
                 headers + ("Content-Type" to "text/plain; charset=utf-8"),
                 answer.take(ANSWER_MAX).toByteArray(Charsets.UTF_8))
-            if (code == 200) BridgeBus.status("Готово — ответ на экране устройства")
-            else {
+            if (code == 200) {
+                pendingPhoto = null
+                BridgeBus.status("Готово — ответ на экране устройства")
+            } else {
                 BridgeBus.log("устройство: ответ не принят (HTTP $code)")
                 BridgeBus.status("ИИ ответил, устройство недоступно")
             }
@@ -524,63 +518,164 @@ class BridgeService : Service() {
         }
     }
 
-    // Устройство просит отправить фото (кнопка «Отправить» в чате «ИИ»)
-    private fun pollSend() {
-        try {
-            val (c, d) = espRequest("/api/state")
-            if (c != 200) return
-            val send = JSONObject(String(d, Charsets.UTF_8)).optLong("send", 0)
-            if (send > lastSendSeen) {
-                if (exec.isShutdown) return
-                lastSendSeen = send
-                BridgeBus.log("Устройство просит отправить фото (#$send)")
-                doPhotoAsk()
+    private fun observeSend(state: JSONObject): String? {
+        val send = state.optLong("send")
+        val photo = state.optLong("id")
+        val filename = state.optString("name")
+        val previous = DeviceSendCursor(
+            prefs.getLong("send_epoch", 0),
+            prefs.getLong("send_seq", 0),
+            prefs.getLong("send_photo", 0),
+            prefs.getString("send_filename", "").orEmpty()
+        )
+        val current = previous.observe(send, photo, filename)
+        val first = !prefs.contains("send_seq")
+        if (first || current != previous) {
+            val edit = prefs.edit()
+                .putLong("send_epoch", current.epoch)
+                .putLong("send_seq", send)
+                .putLong("send_photo", photo)
+                .putString("send_filename", filename)
+            // An answer already on the ESP when upgrading belongs to the old bridge.
+            if (first && send > 0 && state.optInt("state") == 3) {
+                edit.putString("send_completed", current.key)
             }
+            edit.apply()
+        }
+        return current.key.takeIf { send > 0 && photo > 0 }
+    }
+
+    private data class PhotoReply(val answer: String, val question: String, val failed: Boolean = false)
+
+    private fun pendingSendKey(state: JSONObject): String? =
+        if (state.has("boot")) DeviceAiRequest.pending(state)?.key else observeSend(state)
+
+    private fun pollSend() {
+        var key: String? = null
+        try {
+            val (code, data) = espRequest("/api/state")
+            if (code != 200) return
+            val state = JSONObject(String(data, Charsets.UTF_8))
+            val request = DeviceAiRequest.pending(state)
+            key = pendingSendKey(state) ?: return
+            if (key == prefs.getString("send_completed", null)) return
+
+            if (retryKey != key) {
+                retryKey = key
+                retryAt = 0
+                retryDelay = 10_000
+                val kind = if (request?.photo == false) "текст" else "фото"
+                BridgeBus.log("Запрос с ESP32: $kind (#${request?.token?.substringAfter(':') ?: state.optLong("send")})")
+            }
+            if (SystemClock.elapsedRealtime() < retryAt) return
+
+            val cached = prefs.getString("send_reply", null)
+            val cachedQuestion = prefs.getString("send_question", "").orEmpty()
+            val reply = if (prefs.getString("send_reply_key", null) == key && cached != null) {
+                PhotoReply(cached, cachedQuestion, prefs.getBoolean("send_reply_failed", false))
+            } else {
+                val generated = if (request != null) requestDeviceAnswer(request) else requestPhotoAnswer()
+                // Keep the response across reconnects, including a final provider error.
+                if (!prefs.edit()
+                        .putString("send_reply_key", key)
+                        .putString("send_reply", generated.answer)
+                        .putString("send_question", generated.question)
+                        .putBoolean("send_reply_failed", generated.failed)
+                        .commit()) {
+                    throw IOException("Не удалось сохранить ответ на телефоне")
+                }
+                generated
+            }
+
+            val (currentCode, currentData) = espRequest("/api/state")
+            if (currentCode != 200) throw IOException("Устройство недоступно (HTTP $currentCode)")
+            if (pendingSendKey(JSONObject(String(currentData, Charsets.UTF_8))) != key) return
+
+            deliverPhotoAnswer(reply, request?.token)
+            prefs.edit().putString("send_completed", key)
+                .remove("send_reply_key").remove("send_reply").remove("send_question")
+                .remove("send_reply_failed").apply()
+            retryKey = null
+            retryAt = 0
         } catch (e: Exception) {
-            // связи нет — ждём следующего опроса; в фоне это единственная
-            // улика, поэтому лог раз в 30 с (троттлинг, чтобы не спамить)
-            val now = System.currentTimeMillis()
-            if (now - lastPollErrAt > 30_000) {
-                lastPollErrAt = now
-                BridgeBus.log("! фон-опрос /api/state не проходит: ${e.message?.take(80)}")
+            if (e is InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+            if (key != null) {
+                retryAt = SystemClock.elapsedRealtime() + retryDelay
+                retryDelay = (retryDelay * 2).coerceAtMost(120_000)
+                BridgeBus.status("Запрос ожидает повтора")
+                BridgeBus.log("! Запрос в фоне: ${e.message}")
+            } else if (SystemClock.elapsedRealtime() - lastPollErrAt > 30_000) {
+                lastPollErrAt = SystemClock.elapsedRealtime()
+                BridgeBus.log("! фон-опрос /api/state: ${e.message?.take(100)}")
             }
         }
     }
 
-    // Общий сценарий «фото с устройства → ИИ → ответ»: и для кнопки «📷»,
-    // и для запроса «Отправить» с устройства. Вопрос берётся из последней
-    // «висящей» записи чата (пользователь мог набрать его на телефоне).
     private fun runPhotoAsk() {
-        val (sc, sd) = espRequest("/api/state")
-        if (sc != 200) throw IOException("устройство недоступно (HTTP $sc)")
-        val st = JSONObject(String(sd, Charsets.UTF_8))
-        if (st.getInt("id") == 0) {
+        val (code, data) = espRequest("/api/state")
+        if (code != 200) throw IOException("Устройство недоступно (HTTP $code)")
+        if (JSONObject(String(data, Charsets.UTF_8)).optLong("id") == 0L) {
             BridgeBus.status("Фото нет — снимите его на устройстве")
             return
         }
+        deliverPhotoAnswer(requestPhotoAnswer())
+    }
 
+    private fun requestPhotoAnswer(): PhotoReply {
         BridgeBus.status("Качаю фото с устройства…")
-        val (pcode, photo) = espRequest("/api/photo")
-        if (pcode != 200 || photo.isEmpty())
-            throw IOException("фото недоступно (HTTP $pcode)")
+        val (code, photo) = espRequest("/api/photo")
+        if (code != 200 || photo.isEmpty()) throw IOException("Фото недоступно (HTTP $code)")
         BridgeBus.log("Фото: ${photo.size / 1024} КБ")
 
         val question = detectPendingQuestion()
-        if (question.isNotEmpty()) BridgeBus.log("вопрос с устройства: ${question.length} симв")
-
         BridgeBus.status("ИИ думает…")
-        val answer = callAi(photo, question).trim()
-        BridgeBus.log("ответ ИИ: ${answer.length} симв")
+        return try {
+            val answer = callAi(photo, question).take(ANSWER_MAX)
+            BridgeBus.log("Ответ ИИ: ${answer.length} симв")
+            PhotoReply(answer, question)
+        } catch (e: IOException) {
+            if (!isFinalAiFailure(e)) throw e
+            val text = "Ошибка ИИ: ${e.message}"
+            BridgeBus.log(text)
+            PhotoReply(text, question, failed = true)
+        }
+    }
 
+    private fun requestDeviceAnswer(request: DeviceAiRequest): PhotoReply {
+        return try {
+            val photo = if (request.photo) {
+                BridgeBus.status("Качаю фото с устройства…")
+                val encoded = URLEncoder.encode(request.token, "UTF-8")
+                val (code, bytes) = espRequest("/api/photo?request=$encoded")
+                if (code == 404) throw AiReplyException(ReplyFailure.REJECTED, "Фото запроса недоступно")
+                if (code != 200 || bytes.isEmpty()) throw IOException("Фото недоступно (HTTP $code)")
+                BridgeBus.log("Фото: ${bytes.size / 1024} КБ")
+                bytes
+            } else null
+            BridgeBus.status("ИИ думает…")
+            val answer = request.length.fit(callAi(photo, request.text, request.length))
+            BridgeBus.log("Ответ ИИ: ${answer.length} симв")
+            PhotoReply(answer, request.text)
+        } catch (e: IOException) {
+            if (!isFinalAiFailure(e)) throw e
+            val error = "Ошибка ИИ: ${e.message}"
+            BridgeBus.log(error)
+            PhotoReply(error, request.text, failed = true)
+        }
+    }
+
+    private fun deliverPhotoAnswer(reply: PhotoReply, token: String? = null) {
         val headers = mutableMapOf(
             "X-Id" to "auto",
             "Content-Type" to "text/plain; charset=utf-8")
-        if (question.isNotEmpty())
-            headers["X-Question"] = URLEncoder.encode(question, "UTF-8")
-        val (code, _) = espRequest("/api/answer", "POST", headers,
-            answer.take(ANSWER_MAX).toByteArray(Charsets.UTF_8))
-        if (code == 200) BridgeBus.status("Готово — ответ на экране устройства")
-        else BridgeBus.status("ответ не принят (HTTP $code)")
+        if (token != null) headers["X-Request-Id"] = token
+        else if (reply.question.isNotEmpty()) headers["X-Question"] = URLEncoder.encode(reply.question, "UTF-8")
+        val (code, _) = espRequest("/api/answer", "POST", headers, reply.answer.toByteArray(Charsets.UTF_8))
+        if (code != 200) throw IOException("Устройство не приняло ответ (HTTP $code)")
+        BridgeBus.status(if (reply.failed) reply.answer else "Готово — ответ на экране устройства")
     }
 
     // Последняя «висящая» вопрос-запись (t=2), набранная на телефоне
@@ -599,26 +694,36 @@ class BridgeService : Service() {
 
     // ---------- Изображение ----------
 
-    private fun resize(jpeg: ByteArray, maxSide: Int, quality: Int): ByteArray {
-        val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
-        val scale = maxSide.toFloat() / maxOf(bmp.width, bmp.height)
-        val out = if (scale < 1f) {
-            Bitmap.createScaledBitmap(bmp,
-                (bmp.width * scale).toInt().coerceAtLeast(1),
-                (bmp.height * scale).toInt().coerceAtLeast(1), true)
-        } else bmp
-        val bos = ByteArrayOutputStream()
-        out.compress(Bitmap.CompressFormat.JPEG, quality, bos)
-        if (out !== bmp) out.recycle()
-        bmp.recycle()
-        return bos.toByteArray()
+    private fun preparePhoto(jpeg: ByteArray): ByteArray {
+        val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(jpeg))) { decoder, info, _ ->
+            // ImageDecoder applies Exif orientation before returning the bitmap.
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val width = info.size.width
+            val height = info.size.height
+            val scale = 1600f / maxOf(width, height)
+            if (scale < 1f) {
+                decoder.setTargetSize(
+                    (width * scale).toInt().coerceAtLeast(1),
+                    (height * scale).toInt().coerceAtLeast(1)
+                )
+            }
+        }
+        try {
+            val output = ByteArrayOutputStream()
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 92, output)) {
+                throw IOException("Не удалось подготовить снимок")
+            }
+            return output.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
     }
 
     // ---------- Вызов API ИИ (через мобильный интернет) ----------
 
-    private fun callAi(photo: ByteArray?, userText: String): String {
+    private fun callAi(photo: ByteArray?, userText: String, length: DeviceReplyLength? = null): String {
         val key = prefs.getString("key", "")!!
-        if (key.isBlank()) throw IOException("нет API-ключа (⚙ Настройки)")
+        if (key.isBlank()) throw AiReplyException(ReplyFailure.REJECTED, "Нет API-ключа (Настройки)")
         val provider = prefs.getString("provider", "gemini")!!
         val model = prefs.getString("model", "")!!.ifBlank {
             when (provider) {
@@ -632,69 +737,37 @@ class BridgeService : Service() {
             if (provider == "openrouter") "https://openrouter.ai/api/v1/chat/completions"
             else "https://api.openai.com/v1/chat/completions"
 
-        if (photo == null) {   // текстовый вопрос
-            val call: () -> String = {
-                if (provider == "gemini") geminiText(key, userText, model)
-                else openAiText(key, userText, openAiUrl, model)
-            }
-            return askWithRetry(call)
+        if (photo == null) {
+            val text = length?.prompt(userText) ?: userText
+            return if (provider == "gemini") geminiText(key, text, model)
+            else openAiText(key, text, openAiUrl, model)
         }
 
-        // Фото: промпт-инструкция (+ вопрос пользователя, если был набран)
         val prompt = prefs.getString("prompt", DEFAULT_PROMPT)!!
-        val visionPrompt =
-            if (userText.isEmpty()) prompt else "$prompt\n\nВопрос: $userText"
-        val resized = resize(photo, 1568, 85)
-        val b64 = Base64.encodeToString(resized, Base64.NO_WRAP)
-        val call: () -> String = {
-            if (provider == "gemini") callGemini(key, visionPrompt, b64, model)
-            else callOpenAi(key, visionPrompt, b64, openAiUrl, model)
+        val instructions = if (userText.isEmpty()) prompt else "$prompt\n\nВопрос: $userText"
+        val visionPrompt = length?.prompt(instructions) ?: instructions
+        val b64 = try {
+            Base64.encodeToString(preparePhoto(photo), Base64.NO_WRAP)
+        } catch (e: IOException) {
+            throw AiReplyException(ReplyFailure.REJECTED, "Не удалось прочитать фото")
         }
-        return askWithRetry(call)
-    }
+        if (provider == "gemini") return callGemini(key, visionPrompt, b64, model)
 
-    // Повторные попытки: роутер может дать мусорную модель (пустой ответ
-    // или строку "null") — переспрашиваем до 3 раз, роутер каждый раз
-    // выбирает новую модель.
-    private fun askWithRetry(call: () -> String): String {
-        for (attempt in 1..3) {
-            val ans = try {
-                call()
-            } catch (e: Exception) {
-                if (attempt == 3) throw e
-                BridgeBus.log("! ИИ: попытка $attempt не удалась (${e.message?.take(80)}) — повтор…")
-                Thread.sleep(1500)
-                continue
+        val isOpenRouter = provider == "openrouter"
+        // DeepSeek Flash can spend its entire output allowance on reasoning.
+        val lowEffort = isOpenRouter && model.startsWith("deepseek/deepseek-v4.1-flash")
+        val budget = if (isOpenRouter) 4096 else 1200
+        return try {
+            callOpenAi(key, visionPrompt, b64, openAiUrl, model, budget, lowEffort)
+        } catch (e: AiReplyException) {
+            val nextBudget = when {
+                e.reason == ReplyFailure.TOKEN_LIMIT && isOpenRouter -> 6144
+                e.reason == ReplyFailure.EMPTY -> budget
+                else -> throw e
             }
-            if (ans.isNotEmpty() && !ans.equals("null", ignoreCase = true)) return ans
-            BridgeBus.log("ИИ: пустой ответ (попытка $attempt/3) — повтор…")
-            Thread.sleep(1000)
+            BridgeBus.log("ИИ: ${e.message}; один повтор (лимит $nextBudget)")
+            callOpenAi(key, visionPrompt, b64, openAiUrl, model, nextBudget, lowEffort)
         }
-        throw IOException("ИИ вернул пустой ответ (3 попытки)")
-    }
-
-    // Разбор ответа OpenRouter/OpenAI: content — строка, либо массив
-    // частей (так vision-модели иногда отдают), либо null.
-    private fun extractContent(resp: JSONObject): String {
-        val msg = resp.optJSONArray("choices")?.optJSONObject(0)
-            ?.optJSONObject("message") ?: return ""
-        val c = msg.opt("content") ?: return ""
-        return when (c) {
-            is String -> c.trim()
-            is JSONArray -> (0 until c.length()).joinToString("\n") { i ->
-                val p = c.optJSONObject(i) ?: return@joinToString ""
-                if (p.optString("type") == "text") p.optString("text") else ""
-            }.trim()
-            else -> ""   // JSON null и прочее = пусто → повтор
-        }
-    }
-
-    private fun extractGemini(resp: JSONObject): String {
-        val parts = resp.optJSONArray("candidates")?.optJSONObject(0)
-            ?.optJSONObject("content")?.optJSONArray("parts") ?: return ""
-        return (0 until parts.length()).joinToString("\n") {
-            parts.optJSONObject(it)?.optString("text") ?: ""
-        }.trim()
     }
 
     // Прокси для запросов к ИИ (например, локальный порт Happ:
@@ -722,47 +795,19 @@ class BridgeService : Service() {
 
     private fun postJson(urlStr: String, json: JSONObject,
                          headers: Map<String, String> = emptyMap()): JSONObject {
-        val proxy = aiProxy()
-        val conn = (if (proxy != null) URL(urlStr).openConnection(proxy)
-                    else URL(urlStr).openConnection()) as HttpURLConnection
-        if (proxy != null)
-            BridgeBus.log("ИИ: ${URL(urlStr).host} → прокси ${proxy.type()} ${proxy.address()}")
-        try {
-            conn.apply {
-                requestMethod = "POST"
-                connectTimeout = 10_000
-                readTimeout = 60_000
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                doOutput = true
-                outputStream.use { it.write(json.toString().toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            conn.disconnect()
-            if (code !in 200..299) {
-                val msg = try {
-                    JSONObject(text).optJSONObject("error")?.optString("message") ?: text.take(200)
-                } catch (_: Exception) { text.take(200) }
-                throw IOException("API HTTP $code: $msg")
-            }
-            return JSONObject(text)
-        } catch (e: IOException) {
-            // Прямое подключение режется (белый список/VPN) — подсказываем про прокси
-            val noNet = e is ConnectException || e is UnknownHostException ||
-                e is SocketTimeoutException || e is NoRouteToHostException ||
-                e is SocketException
-            if (proxy == null && noNet)
-                throw IOException("${e.message} — ИИ идёт напрямую; укажите " +
-                    "«Прокси для ИИ» в ⚙ (порт Happ)")
-            throw e
+        val rawBody = json.toString().toByteArray(Charsets.UTF_8)
+        val auth = headers["Authorization"]
+        if (prefs.getBoolean("ai_relay", AiRelay.installed(this))) {
+            BridgeBus.log("ИИ → CamLink AI через VPN")
+            return JSONObject(AiRelay.post(this, urlStr, rawBody, auth))
         }
-    }
 
-    private fun logUsedModel(resp: JSONObject) {
-        val m = resp.optString("model", "")
-        if (m.isNotEmpty()) BridgeBus.log("ИИ: модель $m")
+        val url = URL(urlStr)
+        val proxy = aiProxy()
+        val conn = (if (proxy != null) url.openConnection(proxy)
+                    else url.openConnection()) as HttpURLConnection
+        if (proxy != null) BridgeBus.log("ИИ: ${url.host} → прокси ${proxy.address()}")
+        return JSONObject(postAi(conn, rawBody, auth))
     }
 
     private fun openAiText(key: String, text: String,
@@ -774,8 +819,7 @@ class BridgeService : Service() {
                 JSONObject().put("role", "user").put("content", text)))
         val resp = postJson(url, body,
             mapOf("Authorization" to "Bearer $key"))
-        logUsedModel(resp)
-        return extractContent(resp)
+        return openAiReply(resp, BridgeBus::log)
     }
 
     private fun geminiText(key: String, text: String, model: String): String {
@@ -785,24 +829,24 @@ class BridgeService : Service() {
         val resp = postJson(
             "https://generativelanguage.googleapis.com/v1beta/models/" +
             "$model:generateContent?key=$key", body)
-        return extractGemini(resp)
+        return geminiReply(resp, BridgeBus::log)
     }
 
     private fun callOpenAi(key: String, prompt: String, b64: String,
-                           url: String, model: String): String {
+                           url: String, model: String, budget: Int, lowEffort: Boolean): String {
         val content = JSONArray()
             .put(JSONObject().put("type", "text").put("text", prompt))
             .put(JSONObject().put("type", "image_url")
                 .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64")))
         val body = JSONObject()
             .put("model", model)
-            .put("max_tokens", 1200)
+            .put("max_tokens", budget)
             .put("messages", JSONArray().put(
                 JSONObject().put("role", "user").put("content", content)))
+        if (lowEffort) body.put("reasoning", JSONObject().put("effort", "low"))
         val resp = postJson(url, body,
             mapOf("Authorization" to "Bearer $key"))
-        logUsedModel(resp)
-        return extractContent(resp)
+        return openAiReply(resp, BridgeBus::log)
     }
 
     private fun callGemini(key: String, prompt: String, b64: String,
@@ -816,6 +860,6 @@ class BridgeService : Service() {
         val resp = postJson(
             "https://generativelanguage.googleapis.com/v1beta/models/" +
             "$model:generateContent?key=$key", body)
-        return extractGemini(resp)
+        return geminiReply(resp, BridgeBus::log)
     }
 }

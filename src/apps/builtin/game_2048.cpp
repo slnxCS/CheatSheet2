@@ -2,6 +2,7 @@
 #include "apps/builtin/game_2048.h"
 #include "drivers/input.h"
 #include "ui/theme.h"
+#include "services/game_records.h"
 #include <Arduino.h>
 #include <cstring>
 
@@ -256,6 +257,8 @@ static void do_move(int dir) {
             game_over = true;
             if (lbl_hint) lv_label_set_text(lbl_hint, "Game Over! OK");
         }
+        if (game_over && score == best_score && score > 0)
+            game_record_save("g2048", best_score);
     }
 }
 
@@ -273,6 +276,7 @@ static void reset_game() {
 
 // --- Public API ---
 void game_2048_open(lv_obj_t* parent) {
+    best_score = game_record_load("g2048");
     parent_ref = parent;
     lv_obj_set_style_bg_color(parent, lv_color_hex(0x0A0A1A), 0);
 

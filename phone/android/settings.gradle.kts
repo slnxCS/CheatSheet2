@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "CamLink"
-include(":app")
+include(":app", ":relay")

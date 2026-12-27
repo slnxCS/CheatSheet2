@@ -2,6 +2,7 @@
 #include "apps/builtin/tetris_game.h"
 #include "drivers/input.h"
 #include "ui/theme.h"
+#include "services/game_records.h"
 #include <Arduino.h>
 #include <cstring>
 
@@ -304,7 +305,7 @@ static void start_game() {
 
 static void game_over() {
     state = STATE_OVER;
-    if (score > high_score) high_score = score;
+    if (score > high_score) { high_score = score; game_record_save("tetris", high_score); }
     lv_timer_pause(game_timer);
     update_info();
     show_menu_overlay(true);
@@ -377,6 +378,7 @@ static void try_rotate() {
 
 // --- Public API ---
 void tetris_game_open(lv_obj_t* parent) {
+    high_score = game_record_load("tetris");
     parent_ref = parent;
     state = STATE_MENU;
     score = 0;

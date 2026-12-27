@@ -2,6 +2,7 @@
 #include "apps/builtin/flappy_game.h"
 #include "drivers/input.h"
 #include "ui/theme.h"
+#include "services/game_records.h"
 #include <Arduino.h>
 #include <cstring>
 
@@ -143,7 +144,7 @@ static void game_tick(lv_timer_t* t) {
 
     if (check_collision()) {
         state = STATE_OVER;
-        if (score > high_score) high_score = score;
+        if (score > high_score) { high_score = score; game_record_save("flappy", high_score); }
         lv_timer_pause(game_timer);
         if (lbl_info) {
             lv_label_set_text_fmt(lbl_info, "%s GAME OVER  |  OK",
@@ -230,6 +231,7 @@ static void flap() {
 
 // --- Public API ---
 void flappy_game_open(lv_obj_t* parent) {
+    high_score = game_record_load("flappy");
     parent_ref = parent;
     state = STATE_MENU;
     score = 0;

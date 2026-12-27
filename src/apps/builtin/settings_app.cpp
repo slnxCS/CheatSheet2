@@ -19,7 +19,6 @@ static lv_obj_t* lbl_storage_val = nullptr;
 static lv_obj_t* row_wifi = nullptr;
 static lv_obj_t* lbl_wifi_val = nullptr;
 static int current_item = 0;
-static int current_storage = 0; // 0 = Flash, 1 = SD Card (loaded from NVS)
 static bool current_wifi = false;
 static const int ITEM_COUNT = 4;
 
@@ -59,6 +58,30 @@ static void scroll_to_current() {
     if (row) lv_obj_scroll_to_view(row, LV_ANIM_ON);
 }
 
+static void update_storage_label(const char* status = nullptr) {
+    if (!lbl_storage_val) return;
+    const int active = storage_get();
+    if (!status && !storage_is_available(active)) {
+        status = lang_get() == LANG_RU ? "недоступен" : "unavailable";
+    }
+    const char* name = lang_str_settings_storage_name(active);
+    if (status) lv_label_set_text_fmt(lbl_storage_val, "%s (%s)", name, status);
+    else lv_label_set_text(lbl_storage_val, name);
+}
+
+static void toggle_storage() {
+    const int target = 1 - storage_get();
+    if (storage_set(target)) {
+        update_storage_label();
+    } else if (!storage_is_available(target)) {
+        update_storage_label(target == 1
+            ? (lang_get() == LANG_RU ? "SD недоступна" : "SD unavailable")
+            : (lang_get() == LANG_RU ? "Flash недоступна" : "Flash unavailable"));
+    } else {
+        update_storage_label(lang_get() == LANG_RU ? "смена не сохранена" : "change not saved");
+    }
+}
+
 void settings_app_button(int button_id, int event) {
     if (event != BTN_EVENT_CLICKED) return;
 
@@ -87,11 +110,7 @@ void settings_app_button(int button_id, int event) {
                 lv_label_set_text(lbl_lang_val,
                     lang_str_settings_lang_name(LANG_RU));
         } else if (current_item == 2) {
-            current_storage = (current_storage + 1) % 2;
-            storage_set(current_storage);
-            if (lbl_storage_val)
-                lv_label_set_text(lbl_storage_val,
-                    lang_str_settings_storage_name(current_storage));
+            toggle_storage();
         } else if (current_item == 3) {
             wifi_service_set_enabled(!current_wifi);
             current_wifi = wifi_service_enabled();
@@ -114,11 +133,7 @@ void settings_app_button(int button_id, int event) {
                 lv_label_set_text(lbl_lang_val,
                     lang_str_settings_lang_name(LANG_EN));
         } else if (current_item == 2) {
-            current_storage = (current_storage + 1) % 2;
-            storage_set(current_storage);
-            if (lbl_storage_val)
-                lv_label_set_text(lbl_storage_val,
-                    lang_str_settings_storage_name(current_storage));
+            toggle_storage();
         } else if (current_item == 3) {
             wifi_service_set_enabled(!current_wifi);
             current_wifi = wifi_service_enabled();
@@ -143,7 +158,6 @@ static void on_brightness_changed(lv_event_t* e) {
 void settings_app_open(lv_obj_t* parent) {
     parent_ref = parent;
     current_item = 0;
-    current_storage = storage_get(); // Load from NVS
     current_wifi = wifi_service_enabled();
 
     lv_obj_set_style_bg_color(parent, lv_color_hex(0x0A1628), 0);
@@ -268,8 +282,7 @@ void settings_app_open(lv_obj_t* parent) {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     lbl_storage_val = lv_label_create(row_storage);
-    lv_label_set_text(lbl_storage_val,
-                      lang_str_settings_storage_name(current_storage));
+    update_storage_label();
     lv_obj_set_style_text_color(lbl_storage_val, theme_color_accent(), 0);
     lv_obj_set_style_text_font(lbl_storage_val, &lv_font_cyr_14, 0);
 

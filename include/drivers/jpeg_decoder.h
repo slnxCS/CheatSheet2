@@ -3,19 +3,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/**
- * Open JPEG and report its native dimensions (without decoding).
- */
-bool jpeg_open(const uint8_t* jpeg_data, size_t jpeg_len, int* w, int* h);
-void jpeg_close();
+// Report encoded dimensions and the Exif orientation, without decoding pixels.
+bool jpeg_info(const uint8_t* data, size_t len, int* w, int* h, int* orientation);
 
-/**
- * Decode JPEG data to RGB565 buffer.
- * If transpose = true, output is transposed (rows/cols swapped) —
- * matches camera preview orientation.
- */
-bool jpeg_decode_to_rgb565(const uint8_t* jpeg_data, size_t jpeg_len,
-                            uint8_t* out_buf, int out_w, int out_h,
-                            uint32_t out_stride = 0, int scale = 0,
-                            int* actual_w = nullptr, int* actual_h = nullptr,
-                            bool transpose = false);
+// scale is a divisor of 1, 2, 4 or 8. Transpose swaps the output axes.
+bool jpeg_decode_to_rgb565(const uint8_t* data, size_t len,
+                          uint8_t* out, int out_w, int out_h,
+                          uint32_t stride, int scale,
+                          int* actual_w, int* actual_h, bool transpose = false);

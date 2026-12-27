@@ -20,7 +20,7 @@ typedef enum {
 // --- История чата (кольцо, сохраняется в LittleFS /ai_chat.log) ---
 #define AI_HIST_MAX 16
 #define AI_HIST_Q   256    // вопрос (в т.ч. прикреплённый промпт)
-#define AI_HIST_A   1024   // ответ ИИ
+#define AI_HIST_A   2048   // ответ ИИ
 
 typedef struct {
     uint8_t type;          // 0 = событие фото, 1 = вопрос+ответ
@@ -31,7 +31,16 @@ typedef struct {
 
 void ai_link_init();                       // история + обработчики + таймер
 void ai_link_ensure_server();              // запуск сервера, когда WiFi поднят
-void ai_link_notify_photo(fs::FS* f, const char* path);  // из save_photo
+enum class AiReplyLength : uint8_t { Short, Medium, Long };
+
+struct AiPrompt {
+    char text[AI_HIST_Q] = {};
+    AiReplyLength length = AiReplyLength::Medium;
+};
+
+void ai_link_notify_photo(fs::FS* f, const char* path, const AiPrompt* prompt = nullptr);
+bool ai_link_request_text(const AiPrompt& prompt);
+bool ai_link_request_pending();
 
 AiLinkState ai_link_state();
 uint32_t ai_link_photo_id();
@@ -40,8 +49,3 @@ uint32_t ai_link_answer_seq();             // № ответа (для авто�
 uint32_t ai_link_history_seq();            // растёт на каждое событие чата
 int  ai_link_history_count();
 bool ai_link_history_get(int idx, AiHistEntry* out);  // копия одной записи
-
-// «Отправить» в чате: телефон при опросе /api/state увидит рост send_seq
-// и сам заберёт фото → ИИ → ответ. false = фото ещё не снималось.
-bool ai_link_request_send();
-uint32_t ai_link_send_seq();

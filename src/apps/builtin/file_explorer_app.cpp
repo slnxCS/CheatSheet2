@@ -441,12 +441,13 @@ static void open_image_viewer(String filepath, const char* filename) {
     // JPEG декодируем сами (JPEGDEC) и вписываем в экран через lv_canvas:
     // LVGL TJPGD декодирует частично и запрещает трансформации (zoom),
     // поэтому фото в натуральной величине = виден только уголок.
-    int jw = 0, jh = 0;
-    bool is_jpeg = jpeg_open(img_data, img_data_size, &jw, &jh) && jw > 0 && jh > 0;
-    if (is_jpeg) jpeg_close();
+    int jw, jh, orientation;
+    const bool is_jpeg = jpeg_info(img_data, img_data_size, &jw, &jh, &orientation);
 
     bool canvas_ok = false;
     if (is_jpeg) {
+        const bool transpose = orientation == 5;
+        if (transpose) std::swap(jw, jh);
         const int avail_w = 320 - 8;
         const int avail_h = 240 - 28 - 8;
 
@@ -465,7 +466,6 @@ static void open_image_viewer(String filepath, const char* filename) {
         if ((jw + 1) / 2 >= out_w && (jh + 1) / 2 >= out_h) d = 2;
         if ((jw + 3) / 4 >= out_w && (jh + 3) / 4 >= out_h) d = 4;
         if ((jw + 7) / 8 >= out_w && (jh + 7) / 8 >= out_h) d = 8;
-        int scale_param = (d == 1) ? 1 : (d == 2) ? 2 : (d == 4) ? 4 : 8;
 
         int dec_w = (jw + d - 1) / d;
         int dec_h = (jh + d - 1) / d;
@@ -475,7 +475,7 @@ static void open_image_viewer(String filepath, const char* filename) {
             int aw = 0, ah = 0;
             if (jpeg_decode_to_rgb565(img_data, img_data_size,
                                       temp, dec_w, dec_h, dec_w * 2,
-                                      scale_param, &aw, &ah) && aw > 0 && ah > 0) {
+                                      d, &aw, &ah, transpose) && aw > 0 && ah > 0) {
                 img_canvas_buf = (uint8_t*)ps_malloc((size_t)out_w * out_h * 2);
                 if (img_canvas_buf) {
                     memset(img_canvas_buf, 0, (size_t)out_w * out_h * 2);

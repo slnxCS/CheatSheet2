@@ -12,8 +12,10 @@ android {
         minSdk = 29          // WifiNetworkSpecifier требует Android 10+
         targetSdk = 34
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0"
     }
+
+    sourceSets["main"].java.srcDir("../shared/src/main/kotlin")
 
     buildTypes {
         release {

@@ -1,4 +1,5 @@
 #include "services/time_service.h"
+#include "services/storage_service.h"
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <sys/time.h>
@@ -26,6 +27,7 @@ void time_service_set_utc(int64_t utc) {
     // /clock переписываем нечасто (раз в час): значение должно пережить
     // ребут даже без телефона, но флэш не мучаем
     if (s_stored != 0 && utc - s_stored < 3600) return;
+    if (!storage_flash_can_write(24)) return;
     File f = LittleFS.open(CLOCK_FILE, FILE_WRITE);
     if (f) {
         f.printf("%lld\n", (long long)utc);

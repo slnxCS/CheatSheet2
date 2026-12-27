@@ -1,6 +1,7 @@
 #include "services/ai_link.h"
 #include "services/lang_service.h"
 #include "services/time_service.h"
+#include "services/storage_service.h"
 #include "services/wifi_service.h"
 #include "ui/ui_manager.h"
 #include "ui/app_host.h"
@@ -37,7 +38,12 @@ static char       answer_buf[ANSWER_MAX];
 static size_t     answer_len = 0;
 static uint32_t   answer_seq = 0;
 static uint32_t   ui_seq = 0;      // любое событие чата → автооткрытия экрана
-static uint32_t   send_seq = 0;    // запрос «Отправить» из чата
+static uint32_t boot_id = 0;
+static uint32_t send_seq = 0;
+static bool request_pending = false;
+static AiPrompt request_prompt;
+static fs::FS* request_photo_fs = nullptr;
+static char request_photo_path[64] = {};
 
 // Кольцо истории: без memmove, head — слот следующей записи
 static AiHistEntry hist[AI_HIST_MAX];
@@ -78,17 +84,33 @@ uint32_t ai_link_history_seq() {
     return hist_seq;
 }
 
-bool ai_link_request_send() {
-    bool ok = false;
+bool ai_link_request_pending() {
     portENTER_CRITICAL(&lk_mux);
-    if (photo_path[0]) { send_seq++; ok = true; }
+    const bool pending = request_pending;
     portEXIT_CRITICAL(&lk_mux);
-    if (ok) Serial.printf("ai_link: send requested (#%u)\n", (unsigned)send_seq);
-    return ok;
+    return pending;
 }
 
-uint32_t ai_link_send_seq() {
-    return send_seq;
+static void queue_request(const AiPrompt& prompt, fs::FS* fs, const char* path) {
+    // lk_mux is held by the caller. Keep the requested file even if a separate
+    // photo is taken with the standalone camera while the phone is working.
+    ++send_seq;
+    if (send_seq == 0) ++send_seq;
+    request_pending = true;
+    request_prompt = prompt;
+    request_photo_fs = fs;
+    strncpy(request_photo_path, path ? path : "", sizeof(request_photo_path) - 1);
+    request_photo_path[sizeof(request_photo_path) - 1] = '\0';
+    state = fs ? AI_LINK_PENDING : AI_LINK_TAKEN;
+}
+
+bool ai_link_request_text(const AiPrompt& prompt) {
+    if (!prompt.text[0]) return false;
+    portENTER_CRITICAL(&lk_mux);
+    const bool accepted = !request_pending;
+    if (accepted) queue_request(prompt, nullptr, nullptr);
+    portEXIT_CRITICAL(&lk_mux);
+    return accepted;
 }
 
 int ai_link_history_count() {
@@ -172,7 +194,8 @@ static void persist_append(int phys) {
     pers_line[pos++] = '\n';
     pers_line[pos] = '\0';
 
-    File f = LittleFS.open(HIST_FILE, FILE_APPEND);
+    File f;
+    if (storage_flash_can_write(pos)) f = LittleFS.open(HIST_FILE, FILE_APPEND);
     if (f) {
         f.print(pers_line);
         f.close();
@@ -218,7 +241,10 @@ static void hist_add(uint8_t type, const char* q, const char* a) {
 static void persist_rewrite() {
     if (!hist_file_sem) return;
     xSemaphoreTake(hist_file_sem, portMAX_DELAY);
-    File w = LittleFS.open(HIST_FILE, FILE_WRITE);
+    File w;
+    if (storage_flash_can_write(sizeof(pers_line) * AI_HIST_MAX)) {
+        w = LittleFS.open(HIST_FILE, FILE_WRITE);
+    }
     if (w) {
         for (int i = 0; i < hist_cnt; i++) {
             int phys = (hist_head - hist_cnt + i + AI_HIST_MAX * 2) % AI_HIST_MAX;
@@ -273,18 +299,20 @@ static void hist_load() {
     File f = LittleFS.open(HIST_FILE, FILE_READ);
     if (!f) return;
     size_t sz = f.size();
-    if (sz > 65536) {          // защита от мусорного файла
-        f.close();
-        LittleFS.remove(HIST_FILE);
-        return;
+    constexpr size_t read_limit = 64 * 1024;
+    const bool tail_only = sz > read_limit;
+    if (tail_only) {
+        if (!f.seek(sz - read_limit)) return;
+        sz = read_limit;
     }
     char* buf = (char*)malloc(sz + 1);
     if (!buf) { f.close(); return; }
-    f.read((uint8_t*)buf, sz);
-    buf[sz] = '\0';
+    const size_t got = f.read((uint8_t*)buf, sz);
+    buf[got] = '\0';
     f.close();
 
-    char* line = strtok(buf, "\n");
+    char* start = tail_only ? strchr(buf, '\n') : buf;
+    char* line = start ? strtok(start + (tail_only ? 1 : 0), "\n") : nullptr;
     while (line) {
         // Формат: "T\x1fHH:MM\x1fq\x1fa" — разделители после типа,
         // времени и вопроса; ответ идёт до конца строки.
@@ -319,7 +347,7 @@ static void hist_load() {
 
 // ---------- Очередь фото ----------
 
-void ai_link_notify_photo(fs::FS* f, const char* path) {
+void ai_link_notify_photo(fs::FS* f, const char* path, const AiPrompt* prompt) {
     if (!f || !path) return;
     const char* base = strrchr(path, '/');
     base = base ? base + 1 : path;
@@ -331,10 +359,12 @@ void ai_link_notify_photo(fs::FS* f, const char* path) {
     strncpy(photo_name, base, sizeof(photo_name) - 1);
     photo_name[sizeof(photo_name) - 1] = '\0';
     photo_id++;
-    state = AI_LINK_PENDING;
+    const bool queued = prompt && !request_pending;
+    if (queued) queue_request(*prompt, f, path);
+    else if (!request_pending) state = AI_LINK_PENDING;
     portEXIT_CRITICAL(&lk_mux);
 
-    hist_add(0, "", "");   // событие в чат: «фото сохранено»
+    if (!queued) hist_add(0, "", "");
     Serial.printf("ai_link: photo #%u queued (%s)\n",
                   (unsigned)photo_id, photo_path);
 }
@@ -459,33 +489,73 @@ static void time_from_headers() {
         time_service_set_tz((int32_t)strtol(tz.c_str(), nullptr, 10));
 }
 
+static uint32_t parse_request(const String& token) {
+    char* end = nullptr;
+    const unsigned long boot = strtoul(token.c_str(), &end, 10);
+    if (!end || *end != ':' || boot != boot_id) return 0;
+    const unsigned long seq = strtoul(end + 1, &end, 10);
+    return end && *end == '\0' ? (uint32_t)seq : 0;
+}
+
 static void h_state() {
     time_from_headers();
     char name[32];
-    char buf[288];
+    AiPrompt prompt;
     portENTER_CRITICAL(&lk_mux);
-    strncpy(name, photo_name, sizeof(name) - 1);
-    name[sizeof(name) - 1] = '\0';
-    AiLinkState st = state;
-    uint32_t id = photo_id;
-    size_t alen = answer_len;
+    memcpy(name, photo_name, sizeof(name));
+    const AiLinkState st = state;
+    const uint32_t id = photo_id;
+    const uint32_t send = send_seq;
+    const uint32_t seq = answer_seq;
+    const size_t alen = answer_len;
+    const uint32_t hseq = hist_seq;
+    const int count = hist_cnt;
+    const bool pending = request_pending;
+    const bool with_photo = request_photo_fs != nullptr;
+    if (pending) prompt = request_prompt;
     portEXIT_CRITICAL(&lk_mux);
 
-    snprintf(buf, sizeof(buf),
-             "{\"state\":%d,\"id\":%u,\"name\":\"%s\",\"seq\":%u,\"alen\":%u,\"hseq\":%u,\"hcnt\":%d,\"send\":%u}",
-             (int)st, (unsigned)id, name,
-             (unsigned)answer_seq, (unsigned)alen,
-             (unsigned)hist_seq, hist_cnt, (unsigned)send_seq);
-    server.send(200, "application/json", buf);
+    char fields[256];
+    snprintf(fields, sizeof(fields),
+             "{\"state\":%d,\"id\":%u,\"seq\":%u,\"alen\":%u,\"hseq\":%u,\"hcnt\":%d,\"send\":0,\"boot\":%u,\"name\":\"",
+             (int)st, (unsigned)id, (unsigned)seq, (unsigned)alen, (unsigned)hseq,
+             count, (unsigned)boot_id);
+    String out(fields);
+    json_escape_write(out, name);
+    out += '\"';
+    if (send != 0) {
+        out += F(",\"request\":{\"seq\":");
+        out += (unsigned)send;
+        out += F(",\"pending\":");
+        out += pending ? "true" : "false";
+        if (pending) {
+            out += F(",\"photo\":");
+            out += with_photo ? "true" : "false";
+            out += F(",\"length\":");
+            out += (unsigned)prompt.length;
+            out += F(",\"text\":\"");
+            json_escape_write(out, prompt.text);
+            out += '\"';
+        }
+        out += '}';
+    }
+    out += '}';
+    server.send(200, "application/json", out);
 }
 
 static void h_photo() {
-    fs::FS* fsp;
-    char p[64];
+    const String token = server.arg("request");
+    const uint32_t requested = parse_request(token);
+    fs::FS* fsp = nullptr;
+    char p[64] = {};
     portENTER_CRITICAL(&lk_mux);
-    fsp = photo_fs;
-    strncpy(p, photo_path, sizeof(p) - 1);
-    p[sizeof(p) - 1] = '\0';
+    if (token.isEmpty()) {
+        fsp = photo_fs;
+        memcpy(p, photo_path, sizeof(p));
+    } else if (request_pending && requested != 0 && requested == send_seq) {
+        fsp = request_photo_fs;
+        memcpy(p, request_photo_path, sizeof(p));
+    }
     portEXIT_CRITICAL(&lk_mux);
 
     if (!fsp || !p[0]) {
@@ -501,9 +571,9 @@ static void h_photo() {
     f.close();
 
     portENTER_CRITICAL(&lk_mux);
-    if (state == AI_LINK_PENDING) state = AI_LINK_TAKEN;
+    if (state == AI_LINK_PENDING && (!token.isEmpty() || !request_pending)) state = AI_LINK_TAKEN;
     portEXIT_CRITICAL(&lk_mux);
-    Serial.printf("ai_link: photo #%s sent to phone\n", p);
+    Serial.printf("ai_link: photo %s sent to phone\n", p);
 }
 
 // Общий обработчик ответа: вопрос (опц., URL-encoded в заголовке) + текст
@@ -511,10 +581,22 @@ static void handle_chat_reply() {
     time_from_headers();
     String id_h = server.header("X-Id");
     String q_h = server.header("X-Question");
+    String token = server.header("X-Request-Id");
     String body = server.arg("plain");
     if (body.length() == 0) {
         server.send(400, "text/plain", "empty body");
         return;
+    }
+    if (!token.isEmpty()) {
+        const uint32_t requested = parse_request(token);
+        portENTER_CRITICAL(&lk_mux);
+        const bool matches = requested != 0 && requested == send_seq;
+        const bool pending = request_pending;
+        portEXIT_CRITICAL(&lk_mux);
+        if (!matches || !pending) {
+            server.send(matches ? 200 : 409, "text/plain", matches ? "ok" : "request changed");
+            return;
+        }
     }
     if ((size_t)body.length() >= ANSWER_MAX)
         body = body.substring(0, ANSWER_MAX - 1);
@@ -537,9 +619,15 @@ static void handle_chat_reply() {
     answer_len = tlen;
     portEXIT_CRITICAL(&lk_mux);
 
-    // Сначала — дозапись в последний «висящий» вопрос, иначе новый обмен
-    if (!hist_fill_last_answer(txt))
+    if (!token.isEmpty()) {
+        portENTER_CRITICAL(&lk_mux);
+        memcpy(qdec, request_prompt.text, sizeof(qdec));
+        request_pending = false;
+        portEXIT_CRITICAL(&lk_mux);
         hist_add(1, qdec, txt);
+    } else if (!hist_fill_last_answer(txt)) {
+        hist_add(1, qdec, txt);
+    }
 
     Serial.printf("ai_link: chat reply #%u (X-Id=%s, q=%u chars, a=%u chars)\n",
                   (unsigned)answer_seq, id_h.c_str(),
@@ -603,20 +691,30 @@ static void h_history() {
 // "/" — корень с двумя папками (sd — только если карта вставлена).
 
 static fs::FS* fs_resolve(const String& vpath, String& real) {
-    real = "";
+    int prefix;
+    fs::FS* fsp;
     if (vpath == "/flash" || vpath.startsWith("/flash/")) {
-        real = "/";
-        real += vpath.substring(6);          // "/flash/images" → "/images"
-        if (vpath.indexOf("..") >= 0) return nullptr;
-        return &LittleFS;
+        prefix = 6;
+        fsp = &LittleFS;
+    } else if (vpath == "/sd" || vpath.startsWith("/sd/")) {
+        prefix = 3;
+        fsp = &SD_MMC;
+    } else {
+        return nullptr;
     }
-    if (vpath == "/sd" || vpath.startsWith("/sd/")) {
-        real = "/sdcard";
-        if (vpath.length() > 3) real += vpath.substring(3);  // "/sd/DCIM" → "/sdcard/DCIM"
-        if (vpath.indexOf("..") >= 0) return nullptr;
-        return &SD_MMC;
+
+    // FS::open добавляет точку монтирования сам, в том числе для SD_MMC.
+    real = vpath.substring(prefix);
+    if (real.isEmpty()) real = "/";
+    if (real.indexOf('\\') >= 0 || strlen(real.c_str()) != real.length()) return nullptr;
+    for (int start = 1; start < (int)real.length();) {
+        int end = real.indexOf('/', start);
+        if (end < 0) end = real.length();
+        String part = real.substring(start, end);
+        if (part.isEmpty() || part == "." || part == "..") return nullptr;
+        start = end + 1;
     }
-    return nullptr;
+    return fsp;
 }
 
 // GET /api/fs?path=/flash/images — список каталога
@@ -688,36 +786,113 @@ static void h_file_get() {
 
 // POST /api/file?path=/flash/new.bin — загрузить (потоково, по 2-4 КБ)
 static fs::FS* up_fs = nullptr;
-static String   up_real;
-static File     up_file;
-static bool     up_err = false;
+static String up_real;
+static String up_temp;
+static File up_file;
+static bool up_complete = false;
+static int up_status = 0;
+
+static String upload_side_path(const char* suffix) {
+    String path;
+    do {
+        path = "/.camlink-" + String(esp_random(), HEX) + suffix;
+    } while (up_fs->exists(path));
+    return path;
+}
+
+static void reset_upload() {
+    up_file.close();
+    if (up_fs && !up_temp.isEmpty()) up_fs->remove(up_temp);
+    up_fs = nullptr;
+    up_real = "";
+    up_temp = "";
+    up_complete = false;
+    up_status = 0;
+}
 
 static void h_file_upload() {
     HTTPUpload& u = server.upload();
-    if (u.status == UPLOAD_FILE_START) {
-        up_err = false;
-        up_file = File();
-        up_real = "";
-        String vp = server.arg("path");
-        up_fs = vp.length() ? fs_resolve(vp, up_real) : nullptr;
-        if (!up_fs || up_real == "/" || up_real == "/sdcard") { up_err = true; return; }
-        if (up_fs->exists(up_real)) up_fs->remove(up_real);
-        up_file = up_fs->open(up_real, FILE_WRITE);
-        if (!up_file || up_file.isDirectory()) { up_file = File(); up_err = true; }
-    } else if (u.status == UPLOAD_FILE_WRITE) {
-        if (up_err || !up_file) return;
-        if (up_file.write(u.buf, u.currentSize) != u.currentSize) up_err = true;
-    } else if (u.status == UPLOAD_FILE_END) {
-        if (up_file) up_file.close();
+    switch (u.status) {
+        case UPLOAD_FILE_START: {
+            if (up_status != 0) {
+                up_status = 400;
+                return;
+            }
+            up_status = 400;
+            up_fs = fs_resolve(server.arg("path"), up_real);
+            if (!up_fs || up_real == "/" || up_real.endsWith("/") || u.name != "file") return;
+
+            File existing = up_fs->open(up_real, FILE_READ);
+            if (existing && existing.isDirectory()) return;
+            existing.close();
+
+            String directory = up_real.substring(0, up_real.lastIndexOf('/'));
+            if (directory.isEmpty()) directory = "/";
+            File parent = up_fs->open(directory, FILE_READ);
+            if (!parent || !parent.isDirectory()) {
+                up_status = 404;
+                return;
+            }
+            parent.close();
+
+            const int content_length = server.clientContentLength();
+            if (up_fs == &LittleFS && (content_length <= 0 ||
+                !storage_flash_can_write((size_t)content_length))) {
+                up_status = 507;
+                return;
+            }
+
+            up_temp = upload_side_path(".tmp");
+            up_file = up_fs->open(up_temp, FILE_WRITE);
+            up_status = up_file ? 200 : 500;
+            break;
+        }
+        case UPLOAD_FILE_WRITE:
+            if (up_status == 200 && up_file.write(u.buf, u.currentSize) != u.currentSize) {
+                up_status = 500;
+            }
+            break;
+        case UPLOAD_FILE_END: {
+            up_file.close();
+            if (up_status != 200) break;
+            File written = up_fs->open(up_temp, FILE_READ);
+            up_complete = written && written.size() == u.totalSize;
+            if (!up_complete) up_status = 500;
+            break;
+        }
+        case UPLOAD_FILE_ABORTED:
+            reset_upload();
+            break;
     }
 }
 
+static bool commit_upload() {
+    if (up_fs->rename(up_temp, up_real)) return true;
+    if (!up_fs->exists(up_real)) return false;
+
+    // FAT может не заменять файл при rename. Держим прежнюю версию до коммита.
+    String backup = upload_side_path(".bak");
+    if (!up_fs->rename(up_real, backup)) return false;
+    if (!up_fs->rename(up_temp, up_real)) {
+        if (!up_fs->rename(backup, up_real)) {
+            Serial.printf("File upload recovery: %s retained at %s\n",
+                          up_real.c_str(), backup.c_str());
+        }
+        return false;
+    }
+    up_fs->remove(backup);
+    return true;
+}
+
 static void h_file_post() {
-    if (up_err && up_fs && up_real.length() && up_fs->exists(up_real))
-        up_fs->remove(up_real);          // недописанный файл не оставляем
-    up_fs = nullptr;
-    if (up_err) { server.send(500, "application/json", "{\"err\":\"write failed\"}"); return; }
-    server.send(200, "application/json", "{\"ok\":1}");
+    int status = up_status ? up_status : 400;
+    if (status == 200 && (!up_complete || !commit_upload())) status = 500;
+    reset_upload();
+    if (status == 200) server.send(200, "application/json", "{\"ok\":1}");
+    else if (status == 404) server.send(404, "application/json", "{\"err\":\"parent not found\"}");
+    else if (status == 400) server.send(400, "application/json", "{\"err\":\"expected multipart file and valid path\"}");
+    else if (status == 507) server.send(507, "application/json", "{\"err\":\"not enough flash space\"}");
+    else server.send(500, "application/json", "{\"err\":\"write failed\"}");
 }
 
 // DELETE /api/file?path=/flash/img.jpg — удалить файл или пустую папку
@@ -725,7 +900,7 @@ static void h_file_del() {
     String vp = server.arg("path");
     String real;
     fs::FS* fsp = fs_resolve(vp, real);
-    if (!fsp || real == "/" || real == "/sdcard") {
+    if (!fsp || real == "/") {
         server.send(400, "application/json", "{\"err\":\"bad path\"}");
         return;
     }
@@ -733,7 +908,10 @@ static void h_file_del() {
         server.send(404, "application/json", "{\"err\":\"not found\"}");
         return;
     }
-    if (!fsp->remove(real)) {
+    File entry = fsp->open(real, FILE_READ);
+    const bool dir = entry && entry.isDirectory();
+    entry.close();
+    if (!(dir ? fsp->rmdir(real) : fsp->remove(real))) {
         server.send(500, "application/json", "{\"err\":\"remove failed\"}");
         return;
     }
@@ -840,8 +1018,10 @@ void ai_link_init() {
 
     hist_load();   // до обработчиков: файл читаем один раз при загрузке
 
-    const char* hdr_keys[] = {"X-Id", "X-Question", "X-Time", "X-Tz"};
-    server.collectHeaders(hdr_keys, 4);
+    boot_id = esp_random();
+    if (!boot_id) boot_id = 1;
+    const char* hdr_keys[] = {"X-Id", "X-Question", "X-Time", "X-Tz", "X-Request-Id"};
+    server.collectHeaders(hdr_keys, 5);
     server.on("/", HTTP_GET, h_root);
     server.on("/api/state", HTTP_GET, h_state);
     server.on("/api/photo", HTTP_GET, h_photo);

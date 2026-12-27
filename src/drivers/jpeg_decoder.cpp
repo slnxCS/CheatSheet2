@@ -1,164 +1,73 @@
 #include "drivers/jpeg_decoder.h"
 #include <JPEGDEC.h>
+#include <algorithm>
+#include <cstring>
+#include <mutex>
 
 struct DecodeCtx {
-    uint16_t* buf;
-    int out_w;
-    int out_h;
-    uint32_t stride;  // bytes per row
-    bool transpose;   // swap rows/cols (matches preview orientation)
+    uint8_t* buf;
+    int width;
+    int height;
+    uint32_t stride;
+    bool transpose;
 };
 
-static DecodeCtx decode_ctx;
-static JPEGDEC* jpeg_ptr = nullptr;
-static int cb_count = 0;
-static bool jpeg_is_open = false;
+static std::mutex decoder_mutex;
+static JPEGDEC decoder;
 
-static int jpeg_draw_cb(JPEGDRAW* pDraw) {
-    DecodeCtx* ctx = (DecodeCtx*)pDraw->pUser;
-    if (!ctx || !ctx->buf) return 0;
+static int jpeg_draw_cb(JPEGDRAW* draw) {
+    const auto& ctx = *(const DecodeCtx*)draw->pUser;
+    const int width = std::min(draw->iWidthUsed, (ctx.transpose ? ctx.height : ctx.width) - draw->x);
+    const int height = std::min(draw->iHeight, (ctx.transpose ? ctx.width : ctx.height) - draw->y);
 
-    cb_count++;
-    int16_t x = pDraw->x;
-    int16_t y = pDraw->y;
-    int16_t w = pDraw->iWidth;
-    int16_t h = pDraw->iHeight;
-    uint16_t* src = pDraw->pPixels;
-
-    if (ctx->transpose) {
-        // dst[строка = src столбец][столбец = src строка] — транспонирование.
-        // В точности повторяет scale_image() предпросмотра.
-        for (int row = 0; row < h; row++) {
-            int sy = y + row;               // src row → dst col
-            if (sy < 0 || sy >= ctx->out_w) continue;
-
-            for (int col = 0; col < w; col++) {
-                int sx = x + col;           // src col → dst row
-                if (sx < 0 || sx >= ctx->out_h) continue;
-
-                uint16_t* dst = (uint16_t*)((uint8_t*)ctx->buf + sx * ctx->stride) + sy;
-                *dst = src[row * w + col];
+    if (ctx.transpose) {
+        for (int col = 0; col < width; col++) {
+            auto* dst = (uint16_t*)(ctx.buf + (draw->x + col) * ctx.stride) + draw->y;
+            const uint16_t* src = draw->pPixels + col;
+            for (int row = 0; row < height; row++) {
+                dst[row] = src[row * draw->iWidth];
             }
         }
-        return 1;
-    }
-
-    for (int row = 0; row < h; row++) {
-        int dst_y = y + row;
-        if (dst_y < 0 || dst_y >= ctx->out_h) continue;
-
-        int copy_w = w;
-        int src_x_off = 0;
-        if (x < 0) {
-            src_x_off = -x;
-            copy_w += x;
-            x = 0;
-        }
-        if (x + copy_w > ctx->out_w) {
-            copy_w = ctx->out_w - x;
-        }
-        if (copy_w <= 0) continue;
-
-        uint16_t* dst = (uint16_t*)((uint8_t*)ctx->buf + dst_y * ctx->stride) + x;
-        uint16_t* s = src + row * w + src_x_off;
-        for (int i = 0; i < copy_w; i++) {
-            dst[i] = s[i];
+    } else if (width > 0) {
+        for (int row = 0; row < height; row++) {
+            memcpy(ctx.buf + (draw->y + row) * ctx.stride + draw->x * 2,
+                   draw->pPixels + row * draw->iWidth, width * sizeof(uint16_t));
         }
     }
     return 1;
 }
 
-bool jpeg_open(const uint8_t* jpeg_data, size_t jpeg_len, int* w, int* h) {
-    if (!jpeg_ptr) jpeg_ptr = new JPEGDEC();
-
-    // openRAM returns non-zero on SUCCESS
-    int rc = jpeg_ptr->openRAM((uint8_t*)jpeg_data, (int)jpeg_len, jpeg_draw_cb);
-    if (!rc) {
-        Serial.printf("jpegdec: openRAM failed, err=%d\n", jpeg_ptr->getLastError());
-        return false;
-    }
-    jpeg_is_open = true;
-
-    *w = jpeg_ptr->getWidth();
-    *h = jpeg_ptr->getHeight();
-    Serial.printf("jpegdec: native %dx%d bpp=%d\n", *w, *h, jpeg_ptr->getBpp());
-    return true;
+bool jpeg_info(const uint8_t* data, size_t len, int* w, int* h, int* orientation) {
+    const std::lock_guard<std::mutex> lock(decoder_mutex);
+    if (!decoder.openRAM((uint8_t*)data, (int)len, jpeg_draw_cb)) return false;
+    *w = decoder.getWidth();
+    *h = decoder.getHeight();
+    *orientation = decoder.getOrientation();
+    decoder.close();
+    return *w > 0 && *h > 0;
 }
 
-void jpeg_close() {
-    if (jpeg_ptr && jpeg_is_open) {
-        jpeg_ptr->close();
-        jpeg_is_open = false;
-    }
-}
+bool jpeg_decode_to_rgb565(const uint8_t* data, size_t len,
+                          uint8_t* out, int out_w, int out_h,
+                          uint32_t stride, int scale,
+                          int* actual_w, int* actual_h, bool transpose) {
+    if (scale != 1 && scale != 2 && scale != 4 && scale != 8) return false;
+    const std::lock_guard<std::mutex> lock(decoder_mutex);
+    if (!decoder.openRAM((uint8_t*)data, (int)len, jpeg_draw_cb)) return false;
 
-bool jpeg_decode_to_rgb565(const uint8_t* jpeg_data, size_t jpeg_len,
-                            uint8_t* out_buf, int out_w, int out_h,
-                            uint32_t out_stride, int scale,
-                            int* actual_w, int* actual_h,
-                            bool transpose) {
-    cb_count = 0;
+    const int options = scale == 8 ? JPEG_SCALE_EIGHTH :
+                        scale == 4 ? JPEG_SCALE_QUARTER :
+                        scale == 2 ? JPEG_SCALE_HALF : 0;
+    int w = (decoder.getWidth() + scale - 1) / scale;
+    int h = (decoder.getHeight() + scale - 1) / scale;
+    if (transpose) std::swap(w, h);
 
-    if (!jpeg_ptr) jpeg_ptr = new JPEGDEC();
+    DecodeCtx ctx{out, out_w, out_h, stride, transpose};
+    decoder.setUserPointer(&ctx);
+    const bool ok = w <= out_w && h <= out_h && decoder.decode(0, 0, options) > 0;
+    decoder.close();
 
-    // Open if not already open
-    if (!jpeg_is_open) {
-        int rc = jpeg_ptr->openRAM((uint8_t*)jpeg_data, (int)jpeg_len, jpeg_draw_cb);
-        if (!rc) {
-            Serial.printf("jpegdec: openRAM failed, err=%d\n", jpeg_ptr->getLastError());
-            return false;
-        }
-        jpeg_is_open = true;
-    }
-
-    if (out_stride == 0) out_stride = out_w * 2;
-
-    decode_ctx.buf = (uint16_t*)out_buf;
-    decode_ctx.out_w = out_w;
-    decode_ctx.out_h = out_h;
-    decode_ctx.stride = out_stride;
-    decode_ctx.transpose = transpose;
-
-    jpeg_ptr->setUserPointer(&decode_ctx);
-
-    int w = jpeg_ptr->getWidth();
-    int h = jpeg_ptr->getHeight();
-
-    int opts = JPEG_SCALE_EIGHTH;
-    if (transpose) {
-        opts = 0;  // полное разрешение — файл сохраняется без потери деталей
-    } else if (scale > 0) {
-        if (scale >= 8) opts = JPEG_SCALE_EIGHTH;
-        else if (scale >= 4) opts = JPEG_SCALE_QUARTER;
-        else if (scale >= 2) opts = JPEG_SCALE_HALF;
-        else opts = 0;
-    } else {
-        if (w <= out_w * 2 && h <= out_h * 2) {
-            opts = JPEG_SCALE_HALF;
-        } else if (w <= out_w * 4 && h <= out_h * 4) {
-            opts = JPEG_SCALE_QUARTER;
-        }
-    }
-
-    // Compute actual decoded dimensions after scale
-    int shift = 0;
-    if (opts == JPEG_SCALE_HALF) shift = 1;
-    else if (opts == JPEG_SCALE_QUARTER) shift = 2;
-    else if (opts == JPEG_SCALE_EIGHTH) shift = 3;
-
-    int dec_w = (w + (1 << shift) - 1) >> shift;
-    int dec_h = (h + (1 << shift) - 1) >> shift;
-
-    if (transpose) { int t = dec_w; dec_w = dec_h; dec_h = t; }
-
-    if (actual_w) *actual_w = dec_w;
-    if (actual_h) *actual_h = dec_h;
-
-    int rc = jpeg_ptr->decode(0, 0, opts);
-    jpeg_close();
-
-    Serial.printf("jpegdec: decode=%d callbacks=%d dec=%dx%d px[0]=%04X\n",
-                  rc, cb_count, dec_w, dec_h, ((uint16_t*)out_buf)[0]);
-
-    return rc > 0;
+    if (actual_w) *actual_w = w;
+    if (actual_h) *actual_h = h;
+    return ok;
 }

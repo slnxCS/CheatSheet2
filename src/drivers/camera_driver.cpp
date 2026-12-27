@@ -4,37 +4,11 @@
 
 #ifdef BOARD_HAS_PSRAM
 #include "esp_camera.h"
-
-// OV5640 VCM (Voice Coil Motor) focus registers
-#define OV5640_MODULE_ID_ADDR   0x3000
-#define OV5640_SC_PRE_BIAS_ADDR 0x5218
-#define OV5640_SC_MAST_BIAS_ADDR 0x5217
-#define OV5640_SC_LINE_ADDR     0x5216
-#define OV5640_SC_STEP_ADDR     0x5215
+#include "esp_timer.h"
 
 static bool cam_ready = false;
 static camera_fb_t* current_fb = nullptr;
-static int current_focus = 512;
-
-// Запись в регистр через SCCB (I2C камеры)
-static void ov5640_write_reg(uint16_t reg, uint8_t val) {
-    sensor_t* s = esp_camera_sensor_get();
-    if (s) s->set_reg(s, reg, 0xFF, val);
-}
-
-static void ov5640_set_focus(int pos) {
-    // OV5640 VCM control: разбиваем позицию на 3 регистра
-    uint8_t h = (pos >> 8) & 0x03;
-    uint8_t m = (pos >> 4) & 0x0F;
-    uint8_t l = pos & 0x0F;
-
-    ov5640_write_reg(0x5218, (h << 4) | l);  // SC_PRE_BIAS
-    ov5640_write_reg(0x5217, m);              // SC_MAST_BIAS
-    ov5640_write_reg(0x5216, 0x01);           // SC_LINE = 1 (manual mode)
-    ov5640_write_reg(0x5215, 0x01);           // SC_STEP = 1 (enable direct control)
-
-    Serial.printf("Focus set: %d\n", pos);
-}
+static int current_focus = -1;
 
 bool camera_init() {
     if (cam_ready) return true;   // уже «тёплая» (см. camera_app_warm_poll):
@@ -62,17 +36,14 @@ bool camera_init() {
     config.pixel_format = PIXFORMAT_JPEG;
 
     if (psramFound()) {
-        // UXGA (1600x1200) — максимум деталей для OCR. Тяжёлый путь сохранения
-        // (декод+транспонирование+кодирование) живёт в cap_task на ядре 1 и
-        // имеет запасной путь (сырой JPEG), так что UXGA больше не «валит» и
-        // не замораживает UI, а качество остаётся максимальным.
-        config.frame_size = FRAMESIZE_UXGA;  // 1600x1200
-        config.jpeg_quality = 4;              // 0-63, меньше = качественнее: мелкий текст детальнее
+        config.frame_size = FRAMESIZE_UXGA;
+        config.jpeg_quality = 4;
         config.fb_count = 2;
         config.grab_mode = CAMERA_GRAB_LATEST;
         config.fb_location = CAMERA_FB_IN_PSRAM;
     } else {
         config.frame_size = FRAMESIZE_VGA;
+        config.jpeg_quality = 12;
         config.fb_location = CAMERA_FB_IN_DRAM;
         config.fb_count = 1;
     }
@@ -86,26 +57,13 @@ bool camera_init() {
 
     sensor_t* s = esp_camera_sensor_get();
     if (s) {
-        s->set_brightness(s, 0);
-        s->set_saturation(s, -1);
-        s->set_contrast(s, 2);     // чётче разделение «чернила/бумага» (диапазон −3..3)
-        s->set_sharpness(s, 3);    // максимум (−3..3): резче края знаков для OCR
-        s->set_denoise(s, 1);      // минимальный шумоподавитель, не размывает мелкий шрифт
-        s->set_awb_gain(s, 1);
-        s->set_wb_mode(s, 0);
-        s->set_exposure_ctrl(s, 1);
-        s->set_aec2(s, 1);
-        s->set_gain_ctrl(s, 1);
-        s->set_agc_gain(s, 0);
-        s->set_gainceiling(s, (gainceiling_t)6);
-        s->set_bpc(s, 1);
-        s->set_wpc(s, 1);
+        s->set_sharpness(s, 1);
         s->set_hmirror(s, 1);
         s->set_vflip(s, 1);
     }
 
     cam_ready = true;
-    Serial.println("Camera OK (UXGA 1600x1200)");
+    Serial.printf("Camera OK (%s)\n", psramFound() ? "UXGA" : "VGA");
     return true;
 }
 
@@ -114,25 +72,11 @@ void camera_deinit() {
     esp_camera_deinit();
     cam_ready = false;
     current_fb = nullptr;
+    current_focus = -1;
 }
 
 bool camera_capture(uint8_t** buf, size_t* len) {
-    if (!cam_ready) return false;
-
-    // Кадр может быть не готов сразу — несколько попыток,
-    // чтобы одно нажатие OK гарантированно давало фото
-    for (int attempt = 0; attempt < 5; attempt++) {
-        current_fb = esp_camera_fb_get();
-        if (current_fb) {
-            *buf = current_fb->buf;
-            *len = current_fb->len;
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(30));
-    }
-
-    Serial.println("Camera capture failed");
-    return false;
+    return camera_capture_after(buf, len, 0);
 }
 
 void camera_release() {
@@ -142,42 +86,24 @@ void camera_release() {
     }
 }
 
-bool camera_capture_after(uint8_t** buf, size_t* len, uint64_t after_ms) {
-    if (!cam_ready) return false;
+bool camera_capture_after(uint8_t** buf, size_t* len, int64_t after_us) {
+    if (!cam_ready || current_fb) return false;
 
-    camera_fb_t* fb = nullptr;
-    uint64_t start_ms = millis();
+    const int64_t deadline = esp_timer_get_time() + 700000;
+    do {
+        camera_fb_t* frame = esp_camera_fb_get();
+        if (!frame) return false;
 
-    for (int i = 0; i < 30; i++) {
-        camera_fb_t* f = esp_camera_fb_get();
-        if (f) {
-            uint64_t ts = (uint64_t)f->timestamp.tv_sec * 1000 +
-                          (uint64_t)f->timestamp.tv_usec / 1000;
-            bool fresh;
-            if (ts > 0) {
-                fresh = (ts >= after_ms);           // кадр начат после установки фокуса
-            } else {
-                fresh = (millis() - start_ms >= 150);  // время не ведётся — ждём период кадра
-            }
-
-            if (fb) { esp_camera_fb_return(fb); fb = nullptr; }
-            if (fresh) {
-                current_fb = f;
-                *buf = f->buf;
-                *len = f->len;
-                return true;
-            }
-            fb = f;   // держим последний кадр как запасной, отдавая предыдущий
+        const int64_t frame_us = (int64_t)frame->timestamp.tv_sec * 1000000 +
+                                 frame->timestamp.tv_usec;
+        if (frame_us >= after_us) {
+            current_fb = frame;
+            *buf = frame->buf;
+            *len = frame->len;
+            return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(25));
-    }
-
-    if (fb) {          // таймаут: возвращаем последний доступный кадр
-        current_fb = fb;
-        *buf = fb->buf;
-        *len = fb->len;
-        return true;
-    }
+        esp_camera_fb_return(frame);
+    } while (esp_timer_get_time() < deadline);
     return false;
 }
 
@@ -191,16 +117,23 @@ void camera_set_brightness(int val) {
     if (s) s->set_brightness(s, val);
 }
 
-void camera_set_focus(int pos) {
-    if (!cam_ready) return;
-    if (pos < 0) pos = 0;
-    if (pos > 1023) pos = 1023;
-    current_focus = pos;
-    ov5640_set_focus(pos);
-}
+bool camera_set_focus(int pos) {
+    if (!cam_ready || pos < 0 || pos > 1023) return false;
+    sensor_t* sensor = esp_camera_sensor_get();
+    if (!sensor || sensor->id.PID != OV5640_PID) return false;
+    if (pos == current_focus) return true;
 
-int camera_get_focus() {
-    return current_focus;
+    // OV5640, table 7-6: update the 10-bit VCM target, preserving slew settings.
+    const int low = sensor->get_reg(sensor, 0x3602, 0xFF);
+    const int high = sensor->get_reg(sensor, 0x3603, 0xFF);
+    if (low < 0 || high < 0 ||
+        sensor->set_reg(sensor, 0x3602, 0xFF, (low & 0x0F) | ((pos & 0x0F) << 4)) != 0 ||
+        sensor->set_reg(sensor, 0x3603, 0xFF, (high & 0x40) | (pos >> 4)) != 0) {
+        current_focus = -1;
+        return false;
+    }
+    current_focus = pos;
+    return true;
 }
 
 #else
@@ -211,11 +144,10 @@ bool camera_init() {
 }
 void camera_deinit() {}
 bool camera_capture(uint8_t** buf, size_t* len) { return false; }
-bool camera_capture_after(uint8_t** buf, size_t* len, uint64_t after_ms) { return false; }
+bool camera_capture_after(uint8_t** buf, size_t* len, int64_t after_us) { return false; }
 void camera_release() {}
 bool camera_is_ready() { return false; }
 void camera_set_brightness(int val) {}
-void camera_set_focus(int pos) {}
-int camera_get_focus() { return 0; }
+bool camera_set_focus(int pos) { return false; }
 
 #endif
